@@ -1,6 +1,6 @@
 import type { ActivityEvent } from "../../api/activity";
 import type { Job, JobStatus } from "../../api/jobs";
-import { canRetryJob, isActiveJob } from "../../api/jobs";
+import { canRetryJob, isActiveJob, savedToLabel } from "../../api/jobs";
 import { CollectionProgress, type ItemsLoadStatus } from "./CollectionProgress";
 import { ActivityPanel } from "./ActivityPanel";
 import type { ActivityLoadStatus } from "./activity";
@@ -103,7 +103,7 @@ export function JobProgress({
 
       {job.status === "completed" && (
         <p className="job-result" role="status">
-          Saved to App Library{job.final_path ? ` — ${job.final_path}` : ""}
+          {savedToLabel(job)}
         </p>
       )}
       {job.status === "failed" && job.error && (

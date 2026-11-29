@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, NoReturn
 
+from app.domain.jobs import PLEX_DESTINATION_MEDIA_KINDS, destination_allows_media_kind
 from app.domain.library import MediaStorageType
 from app.utils.filenames import (
     conflict_media_filenames,
@@ -63,6 +64,9 @@ class PlacementResult:
     # references this placement must re-verify this identity before
     # committing (ARCHITECTURE.md §38, §51).
     identity: tuple[int, int]
+    # Catalog storage type of the root the file was published under; with
+    # ``relative_path`` it is the ``media_files`` mapping of this copy.
+    storage_type: str = MediaStorageType.APP_LIBRARY.value
 
 
 class PlacementCancelled(Exception):
@@ -71,6 +75,31 @@ class PlacementCancelled(Exception):
 
 class StorageTargetError(ValueError):
     """A catalogued storage mapping is unsupported or not configured."""
+
+
+class DestinationUnavailableError(StorageTargetError):
+    """A Plex publish root is not the verified startup root (fail closed).
+
+    Raised when the root was not captured at startup (unconfigured, missing
+    or unsafe then) or no longer replays to its startup identity. Nothing is
+    created, re-resolved or redirected elsewhere. The message is fixed and
+    never carries a path.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("destination root is unavailable")
+
+
+def startup_target_ok(
+    snapshot: Sequence["StartupProbeResult"] | None, target: str
+) -> bool:
+    """Whether the stored startup write check passed for ``target``.
+
+    A missing snapshot or a missing/failed entry is never success.
+    """
+    if snapshot is None:
+        return False
+    return any(item.target == target and item.ok for item in snapshot)
 
 
 class StoragePathError(ValueError):
@@ -479,6 +508,11 @@ class _PublishDir:
     once — at startup, or by the fallback capture when placement began —
     and are never re-captured or re-resolved during the operation.
 
+    A Plex root publishes directly into the root itself: ``name`` is
+    ``None``, ``fd`` is a duplicate of the startup-verified root descriptor
+    and ``identity`` equals ``root_identity``. ``unavailable`` maps every
+    root replay failure or identity change to ``DestinationUnavailableError``.
+
     ``verify`` replays ``root_steps`` with the existing no-follow,
     alias-aware walker (``replay_root``), requires the replayed root to
     still be ``root_identity`` and ``name`` below it to still be the
@@ -494,19 +528,27 @@ class _PublishDir:
 
     root_fd: int
     fd: int
-    name: str
+    name: str | None
     path: Path
     identity: tuple[int, int]
     root_steps: tuple[_RootStep, ...]
     root_identity: tuple[int, int]
     replay_root: Callable[[tuple[_RootStep, ...]], int]
+    unavailable: bool = False
     _closed: bool = False
 
     def verify(self) -> None:
-        fresh = self.replay_root(self.root_steps)
+        try:
+            fresh = self.replay_root(self.root_steps)
+        except (StorageTargetError, StoragePathError, StorageDeleteFailedError, OSError) as exc:
+            if self.unavailable:
+                raise DestinationUnavailableError from exc
+            raise
         try:
             root = os.fstat(fresh)
             if (root.st_dev, root.st_ino) != self.root_identity:
+                if self.unavailable:
+                    raise DestinationUnavailableError
                 raise StoragePathError("App Library root changed during placement")
             self._check_entry(fresh)
         finally:
@@ -519,6 +561,9 @@ class _PublishDir:
         self._check_entry(self.root_fd)
 
     def _check_entry(self, root_fd: int) -> None:
+        if self.name is None:
+            # Flat root publication: the held fd is the verified root itself.
+            return
         try:
             entry = os.stat(self.name, dir_fd=root_fd, follow_symlinks=False)
         except FileNotFoundError as exc:
@@ -557,10 +602,33 @@ class StorageService:
         # Startup staging-root snapshot for the Q3 Clear History check;
         # ``None`` until initialize_staging_root() captured it.
         self._staging_snapshot: _DeleteRoot | None = None
+        # Path-free result of this process's startup write check; ``None``
+        # until probe_startup_writability() ran (Plex is not selectable then).
+        self._startup_probe: tuple[StartupProbeResult, ...] | None = None
 
     @property
     def library_root(self) -> Path:
         return self._library_root
+
+    def destination_selectable(self, destination: str) -> bool:
+        """Whether a new download may choose ``destination`` (PRODUCT_SPEC §11).
+
+        App Library always. A Plex destination only when its root is
+        configured, was captured at startup and passed the startup write
+        check. That check describes startup permissions only; it is no
+        guarantee that a later write succeeds.
+        """
+        if destination == MediaStorageType.APP_LIBRARY.value:
+            return True
+        if destination not in PLEX_DESTINATION_MEDIA_KINDS:
+            return False
+        try:
+            self.storage_root_for(destination)
+        except StorageTargetError:
+            return False
+        return destination in self._delete_roots and startup_target_ok(
+            self._startup_probe, destination
+        )
 
     def ensure_layout(self) -> None:
         self._staging_root.mkdir(parents=True, exist_ok=True)
@@ -640,6 +708,14 @@ class StorageService:
             raise ValueError(f"video_short_edge is only for video: {media_kind!r}")
 
     @staticmethod
+    def _validate_destination(destination: str, media_kind: str) -> None:
+        """Fail closed before any I/O on an unknown or mismatched destination."""
+        if not destination_allows_media_kind(destination, media_kind):
+            raise StorageTargetError(
+                f"destination {destination!r} does not accept {media_kind!r} media"
+            )
+
+    @staticmethod
     def _candidate_names(
         media_kind: str,
         title: str,
@@ -675,8 +751,17 @@ class StorageService:
         video_short_edge: int | None = None,
         staging_key: str | None = None,
         source_identity: tuple[int, int] | None = None,
+        destination: str = MediaStorageType.APP_LIBRARY.value,
     ) -> PlacementResult:
         """Move finalized media off the event loop without overwriting a target.
+
+        ``destination`` is ``app_library`` (``media_kind/`` directory) or a
+        Plex storage type accepting ``media_kind`` (Plex Music audio, Plex
+        Videos video): the file is then published flat directly under the
+        startup-captured, identity-verified Plex root — never created,
+        re-resolved or redirected to the App Library
+        (``DestinationUnavailableError``). Same link/EXDEV-copy, no-clobber,
+        cancel gate and root replay rules as the App Library.
 
         ``staging_key`` is the runner's own staging key: the source must be a
         regular file inside that staging directory, pinned with the same
@@ -708,6 +793,7 @@ class StorageService:
         elif source_identity is not None:
             raise ValueError("source_identity requires staging_key")
         self._validate_video_short_edge(video_short_edge, media_kind)
+        self._validate_destination(destination, media_kind)
         extension = source.suffix.lstrip(".") or "bin"
         names = self._candidate_names(
             media_kind, title, extension, video_short_edge=video_short_edge
@@ -722,6 +808,7 @@ class StorageService:
                 cancel_requested or (lambda: False),
                 publish_guard,
                 source_identity,
+                destination,
             )
         )
         # Once finalization starts, let its atomic publish finish so callers can
@@ -746,8 +833,13 @@ class StorageService:
         source_order: int | None = None,
         video_short_edge: int | None = None,
         source_identity: tuple[int, int] | None = None,
+        destination: str = MediaStorageType.APP_LIBRARY.value,
     ) -> PlacementResult:
         """Place only a regular output owned by the backend child's staging key.
+
+        ``destination`` follows the same rules as ``place_final``: App Library
+        or a Plex root accepting ``media_kind``, published flat under the
+        startup-verified root with no fallback.
 
         ``source_order`` (video only) is the persisted collection position;
         it prefixes the filename as ``NN - Title.ext`` with at least two
@@ -789,12 +881,13 @@ class StorageService:
             if media_kind != "video":
                 raise ValueError(f"source_order is only for video: {media_kind!r}")
         self._validate_video_short_edge(video_short_edge, media_kind)
+        self._validate_destination(destination, media_kind)
         operation = asyncio.create_task(asyncio.to_thread(
             self._place_child_final_sync,
             child_staging_key, adapter_output_path, media_kind, title,
             cancel_requested or (lambda: False), publish_guard,
             source_order=source_order, video_short_edge=video_short_edge,
-            source_identity=source_identity,
+            source_identity=source_identity, destination=destination,
         ))
         while True:
             try:
@@ -1077,6 +1170,33 @@ class StorageService:
             os.close(parent_fd)
             raise
 
+    def _open_plex_publish_dir(self, destination: str) -> _PublishDir:
+        """Open a Plex root itself as the flat publish directory, fail closed.
+
+        Only the root captured by ``initialize_delete_roots`` is used: it is
+        replayed with the no-follow walker and must still show its startup
+        identity. A root that was not captured (unconfigured, missing or
+        unsafe at startup) or that changed raises
+        ``DestinationUnavailableError``. Nothing is created (no ``mkdir``),
+        no current path is resolved and there is no App Library fallback.
+        """
+        captured = self._delete_roots.get(destination)
+        if captured is None:
+            raise DestinationUnavailableError
+        try:
+            root_fd, root_path = self._open_validated_root(destination)
+        except (StorageTargetError, StoragePathError, StorageDeleteFailedError, OSError) as exc:
+            raise DestinationUnavailableError from exc
+        try:
+            fd = os.dup(root_fd)
+        except BaseException:
+            os.close(root_fd)
+            raise
+        return _PublishDir(
+            root_fd, fd, None, root_path, captured.identity, captured.steps,
+            captured.identity, self._open_root_descriptor, unavailable=True,
+        )
+
     def _open_publish_dir(self, media_kind: str) -> _PublishDir:
         """Open the flat ``media_kind`` directory through a verified root fd.
 
@@ -1237,6 +1357,7 @@ class StorageService:
         publish_guard: AbstractContextManager[Any] | None,
         *,
         allow_link: bool,
+        destination: str = MediaStorageType.APP_LIBRARY.value,
     ) -> PlacementResult:
         """Publish a pinned source at the first free name, never clobbering.
 
@@ -1253,8 +1374,16 @@ class StorageService:
         unlinked; a mismatch fails
         closed (no catalog facts, source kept; the published name is left,
         never auto-deleted). Exhaustion raises ``FileExistsError``.
+
+        A Plex ``destination`` publishes flat into its verified root
+        (``_open_plex_publish_dir``); the catalog path is then the bare
+        published name under that storage type.
         """
-        publish = self._open_publish_dir(media_kind)
+        plex = destination != MediaStorageType.APP_LIBRARY.value
+        publish = (
+            self._open_plex_publish_dir(destination) if plex
+            else self._open_publish_dir(media_kind)
+        )
         temp: tuple[str, tuple[int, int]] | None = None
 
         def register(name: str, identity: tuple[int, int]) -> None:
@@ -1299,9 +1428,10 @@ class StorageService:
             source.delete()  # descriptor-relative identity recheck + unlink
             return PlacementResult(
                 final_path=publish.path / published,
-                relative_path=f"{media_kind}/{published}",
+                relative_path=published if plex else f"{media_kind}/{published}",
                 size_bytes=size,
                 identity=expected,
+                storage_type=destination,
             )
         finally:
             if temp is not None:
@@ -1350,6 +1480,7 @@ class StorageService:
         source_order: int | None = None,
         video_short_edge: int | None = None,
         source_identity: tuple[int, int] | None = None,
+        destination: str = MediaStorageType.APP_LIBRARY.value,
     ) -> PlacementResult:
         source = self._prepare_child_output(key, output)
         try:
@@ -1365,7 +1496,7 @@ class StorageService:
             # Always copy from the pinned fd (no portable fd hard link).
             return self._publish_pinned(
                 source, media_kind, names, cancel_requested, publish_guard,
-                allow_link=False,
+                allow_link=False, destination=destination,
             )
         finally:
             source.close()
@@ -1379,6 +1510,7 @@ class StorageService:
         cancel_requested: Callable[[], bool],
         publish_guard: AbstractContextManager[Any] | None = None,
         source_identity: tuple[int, int] | None = None,
+        destination: str = MediaStorageType.APP_LIBRARY.value,
     ) -> PlacementResult:
         source = (
             self._pin_unowned_source(source_path) if staging_key is None
@@ -1392,7 +1524,7 @@ class StorageService:
             # from the pinned descriptor.
             return self._publish_pinned(
                 source, media_kind, names, cancel_requested, publish_guard,
-                allow_link=True,
+                allow_link=True, destination=destination,
             )
         finally:
             source.close()
@@ -1436,6 +1568,8 @@ class StorageService:
         pairs; no descriptors are cached, every operation re-walks and
         re-checks (ARCHITECTURE.md §38, §49).
         """
+        # A new capture invalidates any previous startup write-check result.
+        self._startup_probe = None
         roots: dict[str, _DeleteRoot] = {}
         for storage_type in (
             MediaStorageType.APP_LIBRARY.value,
@@ -1540,7 +1674,9 @@ class StorageService:
             if reason is not None:
                 logger.warning("Startup storage write check failed: %s: %s", target, reason)
             results.append(StartupProbeResult(target, reason is None, reason))
-        return tuple(results)
+        # Kept for destination selectability (never re-run, never persisted).
+        self._startup_probe = tuple(results)
+        return self._startup_probe
 
     def _probe_captured_root(self, snapshot: _DeleteRoot | None) -> str | None:
         """Probe one captured root; ``None`` on success, else a reason token."""

@@ -10,11 +10,16 @@ import {
   retryJob,
   useCreateJob,
   outputProfilesFor,
+  DEFAULT_JOB_DESTINATION,
+  destinationAcceptsKind,
   type CollectionMode,
   type Job,
+  type JobDestination,
   type OutputMediaKind,
   type OutputProfile,
 } from "../api/jobs";
+import { destinationSelectable, useAppSettings } from "../api/settings";
+import type { DestinationOptionState } from "../features/new-download/AnalysisResult";
 import { subscribeToJobUpdates } from "../api/events";
 import { AnalysisResult } from "../features/new-download/AnalysisResult";
 import { AnalyzeForm } from "../features/new-download/AnalyzeForm";
@@ -106,6 +111,13 @@ export function NewDownloadPage() {
   const [videoCeilingSelection, setVideoCeilingSelection] = useState<{
     analysisId: string;
     ceiling: CollectionVideoCeiling;
+  } | null>(null);
+  // Explicit non-default destination for one analysis snapshot. Cleared on a
+  // media kind/mode change and on every new analysis, so an invalid choice
+  // returns to App Library and never comes back (PRODUCT_SPEC §11).
+  const [destinationSelection, setDestinationSelection] = useState<{
+    analysisId: string;
+    destination: JobDestination;
   } | null>(null);
   // Remembered choices read once per analysis result object (so a repeated
   // analysis id still re-reads). Explicit resets below clear parts of it, so
@@ -206,6 +218,9 @@ export function NewDownloadPage() {
   }, [acceptSnapshot]);
   const analyze = useAnalyzeUrl();
   const createJob = useCreateJob();
+  // Same shared read-only settings query as the app-wide startup warning:
+  // no extra polling or probe; a failed read keeps Plex unavailable.
+  const appSettings = useAppSettings();
 
   // Each new analysis result object starts from the stored preference (or none).
   const analysisSource = analyze.data ?? null;
@@ -308,6 +323,42 @@ export function NewDownloadPage() {
       ? (videoCeilingSelection?.ceiling ?? null)
       : rememberedValue.collectionCeiling;
 
+  // A Plex destination is offered only when the backend reports it selectable
+  // and it accepts the current media kind; App Library is always offered.
+  const destinationOptions: Record<"plex_music" | "plex_video", DestinationOptionState> = {
+    plex_music: {
+      serverSelectable: destinationSelectable(appSettings.data, "plex_music"),
+      available:
+        destinationSelectable(appSettings.data, "plex_music") &&
+        destinationAcceptsKind("plex_music", outputKind),
+    },
+    plex_video: {
+      serverSelectable: destinationSelectable(appSettings.data, "plex_video"),
+      available:
+        destinationSelectable(appSettings.data, "plex_video") &&
+        destinationAcceptsKind("plex_video", outputKind),
+    },
+  };
+  const destinationAvailable = (target: JobDestination) =>
+    target === "app_library" || destinationOptions[target].available;
+  const liveDestination =
+    destinationSelection?.analysisId === analyze.data?.analysis_id
+      ? destinationSelection?.destination ?? null
+      : null;
+  const destination: JobDestination =
+    liveDestination != null && destinationAvailable(liveDestination)
+      ? liveDestination
+      : DEFAULT_JOB_DESTINATION;
+
+  const handleSelectDestination = (target: JobDestination) => {
+    const result = analyze.data;
+    if (result == null || analyze.isPending || createJob.isPending || createPending.current ||
+      !destinationAvailable(target)) return;
+    setDestinationSelection(
+      target === DEFAULT_JOB_DESTINATION ? null : { analysisId: result.analysis_id, destination: target },
+    );
+  };
+
   const handleSelectVideoCeiling = (ceiling: CollectionVideoCeiling | null) => {
     const result = analyze.data;
     if (result == null || !offersVideoCeiling || analyze.isPending || createJob.isPending ||
@@ -327,6 +378,8 @@ export function NewDownloadPage() {
   const leaveKindFor = (nextKind: OutputMediaKind | null) => {
     if (nextKind === outputKind) return;
     setOutputSelection(null);
+    // A kind change returns the destination to App Library for good.
+    setDestinationSelection(null);
     const rememberedProfile = rememberedValue.outputProfile;
     const applied =
       liveOutputSelection != null ||
@@ -416,8 +469,12 @@ export function NewDownloadPage() {
   const handleSelectCollectionMode = (mode: CollectionMode) => {
     if (!collectionSnapshotMatches) return;
     const previousMode = activeCollectionSelection?.mode ?? null;
-    // The mode decides the audio/video output set: a change clears the choice.
-    if (mode !== previousMode) setOutputSelection(null);
+    // The mode decides the audio/video output set and the Plex destination
+    // that fits it: a change clears both (destination back to App Library).
+    if (mode !== previousMode) {
+      setOutputSelection(null);
+      setDestinationSelection(null);
+    }
     // The first explicit mode keeps the remembered values (applied only where
     // valid for it); a later mode change resets them like any other choice.
     if (previousMode != null && mode !== previousMode) {
@@ -447,6 +504,8 @@ export function NewDownloadPage() {
         // analysis id.
         setOutputSelection(null);
         setVideoCeilingSelection(null);
+        // Every new draft starts at App Library, even for a repeated analysis id.
+        setDestinationSelection(null);
       },
     });
   };
@@ -536,7 +595,7 @@ export function NewDownloadPage() {
               ? { kind: "original_best_available", max_height: videoCeiling }
               : { kind: "original_best_available" },
           output_profile: outputProfile,
-          destination: "app_library",
+          destination,
         },
         { onSuccess: handleCreated, onSettled: releaseCreate },
       );
@@ -549,7 +608,7 @@ export function NewDownloadPage() {
           analysis_id: result.analysis_id,
           variant_id: selectedVariantId,
           output_profile: outputProfile,
-          destination: "app_library",
+          destination,
         },
         { onSuccess: handleCreated, onSettled: releaseCreate },
       );
@@ -821,6 +880,9 @@ export function NewDownloadPage() {
           isAnalyzing={analyze.isPending}
           onSelectVariant={handleSelectVariant}
           onSelectOutputProfile={handleSelectOutputProfile}
+          destination={destination}
+          destinationOptions={destinationOptions}
+          onSelectDestination={handleSelectDestination}
           onToggleCollectionItem={handleToggleCollectionItem}
           onSelectAllCollectionItems={handleSelectAllCollectionItems}
           onDeselectAllCollectionItems={handleDeselectAllCollectionItems}

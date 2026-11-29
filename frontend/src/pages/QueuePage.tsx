@@ -13,7 +13,7 @@ import {
   type QueueDetail,
   type QueueView,
 } from "../features/queue/useQueue";
-import { canRetryJob, type Job } from "../api/jobs";
+import { canRetryJob, savedToLabel, type Job } from "../api/jobs";
 
 // Several details can be on the page at once: DOM ids are per job ID (one
 // open detail per ID), so every row toggle/Activity toggle controls its own.
@@ -92,7 +92,7 @@ function JobDetail({
       {error && <p className="job-result job-error" role="alert">{error}</p>}
       {job.status === "completed" && (
         <p className="job-result">
-          Saved to App Library{job.final_path ? ` — ${job.final_path}` : ""}
+          {savedToLabel(job)}
         </p>
       )}
       {job.status === "failed" && job.error && (

@@ -1546,6 +1546,104 @@ async def test_cancel_during_edit_drains_worker_and_publishes_nothing(
         await h.engine.dispose()
 
 
+def _plex_harness(tmp_path: Path, *, create: bool = True) -> tuple[Harness, Path, Path]:
+    music, video = tmp_path / "plex-music", tmp_path / "plex-video"
+    if create:
+        music.mkdir()
+        video.mkdir()
+    h = Harness(tmp_path)
+    h.storage = StorageService(
+        tmp_path / "staging", tmp_path / "library",
+        plex_music_root=music, plex_video_root=video,
+    )
+    h.storage.ensure_layout()
+    h.storage.initialize_delete_roots()
+    h.deps = ChildRunnerDeps(h.sessions, h.adapters, h.adapters, h.adapters, h.storage)
+    return h, music, video
+
+
+async def _seed_destination(h: Harness, mode: str, destination: str) -> None:
+    async with h.sessions() as session:
+        await jobs.stage_collection_job(session, parent(
+            status="analyzing", collection_mode=mode, destination=destination,
+        ), [child(2, title="Track")], owner_id="owner")
+        await session.commit()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode,destination", [
+    ("audio", "plex_music"), ("video", "plex_video"),
+])
+async def test_child_publishes_flat_into_parent_plex_destination(
+    tmp_path: Path, mode: str, destination: str,
+) -> None:
+    h, music, video = _plex_harness(tmp_path)
+    try:
+        await _seed_destination(h, mode, destination)
+        assert await h.run() == ChildResult.COMPLETED
+        facts = await h.facts()
+        assert facts[0] == "completed"
+        [copy] = facts[6]
+        assert copy.storage_type == destination
+        root, other = (music, video) if destination == "plex_music" else (video, music)
+        # Flat under the Plex root: the catalog path is the bare file name.
+        assert sorted(os.listdir(root)) == [copy.path]
+        assert "/" not in copy.path
+        assert (copy.path == "02 - Track.mp4") is (mode == "video")
+        assert os.listdir(other) == []
+        assert not list((tmp_path / "library" / ("audio" if mode == "audio" else "video"))
+                        .iterdir())
+        async with h.sessions() as session:
+            row = await session.get(JobItem, "child-2")
+            assert row is not None and row.final_path == copy.path
+        # The catalog mapping resolves through the same verified root.
+        prepared = h.storage.prepare_media_file(copy.storage_type, copy.path)
+        prepared.close()
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode,destination", [
+    ("audio", "plex_video"), ("video", "plex_music"), ("audio", "device"),
+])
+async def test_incompatible_persisted_destination_fails_before_probe(
+    tmp_path: Path, mode: str, destination: str,
+) -> None:
+    h, music, video = _plex_harness(tmp_path)
+    try:
+        await _seed_destination(h, mode, destination)
+        with pytest.raises(JobError) as caught:
+            await h.run()
+        assert caught.value.code == JobErrorCode.INVALID_DESTINATION
+        assert h.adapters.calls == []
+        facts = await h.facts()
+        assert facts[5] is None and facts[6] == []
+        assert os.listdir(music) == [] and os.listdir(video) == []
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_missing_plex_root_fails_child_without_fallback(tmp_path: Path) -> None:
+    h, music, _ = _plex_harness(tmp_path, create=False)
+    try:
+        await _seed_destination(h, "audio", "plex_music")
+        with pytest.raises(JobError) as caught:
+            await h.run()
+        assert caught.value.code == JobErrorCode.DESTINATION_UNAVAILABLE
+        assert caught.value.retryable is True
+        assert str(tmp_path) not in (caught.value.detail or "")
+        facts = await h.facts()
+        assert facts[5] is None and facts[6] == []
+        assert not music.exists()
+        assert not list((tmp_path / "library" / "audio").iterdir())
+        # The staged output stays for a Retry to the same destination.
+        assert (tmp_path / "staging" / "child-2").exists()
+    finally:
+        await h.engine.dispose()
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("failure", ["lost_claim", "catalog", "commit"])
 async def test_tag_fallback_warning_requires_committed_completion(

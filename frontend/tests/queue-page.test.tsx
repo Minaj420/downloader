@@ -525,6 +525,26 @@ describe("QueuePage detail", () => {
     expect(screen.queryByRole("region", { name: "Job details" })).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["app_library", "App Library", "audio/c.opus"],
+    ["plex_music", "Plex Music", "c.opus"],
+    ["plex_video", "Plex Videos", "c.mp4"],
+  ])("shows a completed %s job with its real destination and final path", async (destination, label, finalPath) => {
+    const done = job("c", { status: "completed", created_at: at(9), destination, final_path: finalPath });
+    server.pages.set("", { jobs: [done], next_cursor: null });
+    server.jobs.set("c", done);
+    server.activity.set("c", []);
+    const { user } = await mount();
+
+    await user.click(row("Job c").getByRole("button", { name: "Details" }));
+    await settle();
+    const detail = within(screen.getByRole("region", { name: "Job details" }));
+    expect(detail.getByText(`Saved to ${label} — ${finalPath}`)).toBeInTheDocument();
+    if (destination !== "app_library") {
+      expect(detail.queryByText(/Saved to App Library/)).not.toBeInTheDocument();
+    }
+  });
+
   // Previously "after the selection changes": with several History details
   // open, opening y no longer closes x, so the stale case is x's own close.
   it("ignores a stale detail response after its detail closed, leaving another open detail alone", async () => {

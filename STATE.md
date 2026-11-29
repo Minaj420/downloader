@@ -13,7 +13,7 @@ Devam özeti; iş akışı `docs/WORKFLOW.md`.
 - M6-Q20 kapandı: Compose seçici/Ses PASS, Shorts 4/4, 1080×1920 doğrulandı; tavan dışı yedek otomatik PASS, uygun canlı kaynak yok, kullanıcı kapanışı onayladı. Katalog eşleşmesi (§16) gerekirse önce koleksiyonlarda.
 - Q3 `main`'de; deneysel dal M7'yi engellemiyor. Compose Q3 UI PASS: 18/20 önizleme, varsayılan ve iptaller dahil silme, restart sonrası eski önizleme reddi, Library katalog kaydı; düğme geometrisi ve oynatma denenmedi.
 - M7-StartupProbe kapandı (28 Kasım macOS Compose smoke PASS). M7-S1 hedefli kontroller ve review temiz.
-- M7-S1 kapandı: 29 Kasım Fedora Compose smoke 3/3 PASS; Ayarlar varsayılanları, salt okunur Plex uyarısı ve yazılabilir başlatmada bandın kalkması doğrulandı. Sırada M7 kapanış kontrolleri.
+- M7-S1: 29 Kasım Fedora Compose 3/3 PASS. M7-PlexDownload: eşleşen ses/video hedefleri hazır; 1276 backend/1 skip, 324 frontend, lint/tip ve review temiz. Sırada Compose smoke, sonra Library ek kopya ve güvenli silme.
 - M7 sonrası v0.1: M6.7 yeni ses parçalarına gömülü kaynak görseli (ARCH §59); henüz başlanmadı.
 - M6.5-T2/T3 Fedora Compose PASS (Mutagen 1.48.1, MP3 etiket ve WAV); T3 hedefli 791 test/Ruff/mypy ve review PASS.
 - M6.5 metin etiketi Compose PASS: Opus/MP3 etiket 2/2, MP3 oynatma, WAV 2/2 uyarısız, Shorts 2/2 oynatma/sıra, ses iptal 1/2 → Retry 2/2 kopyasız. ARCH §14 probe başlığı notu should-fix.
@@ -25,7 +25,7 @@ Devam özeti; iş akışı `docs/WORKFLOW.md`.
 - M6.6 güvenilir albüm grubu/ön hazırlık ve çoklu album_artists klasör değeri; M6.7 cover.jpg seçimi açık.
 - M6.9 yalnız seçim ekranından kullanıcı isterse; MB/CAA aday, hak/API/embed koşulları o işte netleşecek.
 - Mutagen lisansı kişisel kullanıma engel değil; dağıtım uyumu notu sürer. M9 kalite/boyut bekler.
-- M7 madde 8 (Plex hedefleri): Ayarlar'daki “henüz indirme hedefi olarak seçilemez” metnini kaldır/güncelle; S2 v0.1 sonrası.
+- M7-PlexDownload should-fix: yayında yazma reddini root altında deterministik EACCES ile test et; S2 v0.1 sonrası.
 - M6.5 platform ikonları: YouTube Music/Shorts görsel PASS, Other yalnız otomatik test. Lisans/marka doğrulaması ertelendi.
 ## Açık bulgular
 - should-fix: eski conversion durumları PRODUCT_SPEC §8–9 ve ARCHITECTURE M6 kapanış paragrafında bayat.

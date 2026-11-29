@@ -141,6 +141,33 @@ async def test_subset_actual_counters_and_completed_catalog_immutable(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode,destination", [("audio", "plex_music"), ("video", "plex_video")])
+async def test_retry_keeps_the_persisted_plex_destination(
+    tmp_path: Path, mode: str, destination: str,
+) -> None:
+    engine, sessions = factory(tmp_path)
+    service, manager, bus = runtime(sessions)
+    try:
+        async with sessions() as session:
+            await jobs.stage_collection_job(session, parent(
+                status="failed", collection_mode=mode, destination=destination,
+                error_code="all_children_failed",
+            ), [child(status="failed", error_code="destination_unavailable")], owner_id="owner")
+            await session.commit()
+        record = await service.retry_job(Actor(id="owner"), "parent")
+        assert record is not None and record.status == "queued"
+        assert record.destination == destination
+        async with sessions() as session:
+            stored = await session.get(DownloadJob, "parent")
+            item = await session.get(JobItem, "child-1")
+            assert stored is not None and stored.destination == destination
+            # A runtime-unavailable Plex root is a retryable child failure.
+            assert item is not None and item.status == "queued"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("case", ["queued", "analyzing", "downloading", "post_processing",
                                  "finalizing", "completed", "unknown", "owner", "kind",
                                  "no_eligible", "empty"])

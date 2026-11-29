@@ -438,6 +438,8 @@ Save to
 ☐ Keep a copy in App Library
 ```
 
+**Destination and media kind (approved user decision, M7-PlexDownload).** For single and collection downloads alike, Plex Music accepts audio only and Plex Videos video only; App Library accepts both and stays the default. A collection follows its explicit Audio/Video mode. The backend enforces this independent of the UI. A Plex destination is selectable only when it is configured and passed this startup's write check (§23); otherwise the request is rejected explicitly. That startup result is no guarantee of a later write: an actual write failure is reported clearly without exposing paths. The file is placed flat directly under the configured Plex root (no created folders, no App Library fallback, existing files are never overwritten). Retry and restart recovery keep the job's destination. When the mode or the draft changes so that a chosen Plex destination no longer fits, the UI returns to App Library.
+
 ## App Library
 
 Stores the physical media inside Downloader-managed storage.

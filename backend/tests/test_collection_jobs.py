@@ -267,6 +267,69 @@ def test_video_short_edge_ceiling_round_trip_and_default(
     assert (json.loads(row[0]) if row[0] is not None else None) == stored
 
 
+def _row_count(settings: Settings) -> int:
+    with sqlite3.connect(settings.state_dir / "downloader.db") as connection:
+        return int(connection.execute("SELECT COUNT(*) FROM download_jobs").fetchone()[0])
+
+
+@pytest.mark.parametrize("mode,destination", [
+    ("audio", "plex_music"), ("video", "plex_video"),
+    ("audio", "app_library"), ("video", "app_library"),
+])
+def test_matching_collection_destination_is_persisted(
+    client: TestClient, analyzer: FakeAnalyzer, settings: Settings,
+    monkeypatch: pytest.MonkeyPatch, mode: str, destination: str,
+) -> None:
+    storage = cast(FastAPI, client.app).state.job_service._storage
+    # Startup write check passed for both Plex roots (filesystem covered elsewhere).
+    monkeypatch.setattr(storage, "destination_selectable", lambda target: True)
+    request = request_for(analyze(client, analyzer))
+    request.update(collection_mode=mode, destination=destination)
+    response = client.post("/api/v1/jobs", json=request)
+    assert response.status_code == 200, response.json()
+    job = response.json()
+    assert job["destination"] == destination
+    assert client.get(f"/api/v1/jobs/{job['id']}").json()["destination"] == destination
+    assert [j["destination"] for j in client.get("/api/v1/jobs").json()["jobs"]] == [destination]
+    with sqlite3.connect(settings.state_dir / "downloader.db") as connection:
+        assert connection.execute("SELECT destination FROM download_jobs").fetchone() == (
+            destination,)
+
+
+@pytest.mark.parametrize("mode,destination", [
+    ("audio", "plex_video"), ("video", "plex_music"), ("audio", "device"),
+])
+def test_incompatible_collection_destination_is_rejected(
+    client: TestClient, analyzer: FakeAnalyzer, settings: Settings,
+    monkeypatch: pytest.MonkeyPatch, mode: str, destination: str,
+) -> None:
+    storage = cast(FastAPI, client.app).state.job_service._storage
+    monkeypatch.setattr(storage, "destination_selectable", lambda target: True)
+    request = request_for(analyze(client, analyzer))
+    request.update(collection_mode=mode, destination=destination)
+    response = client.post("/api/v1/jobs", json=request)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_destination"
+    assert _row_count(settings) == 0
+
+
+@pytest.mark.parametrize("destination", ["plex_music", "plex_video"])
+def test_unselectable_plex_collection_destination_is_rejected(
+    client: TestClient, analyzer: FakeAnalyzer, settings: Settings, destination: str,
+) -> None:
+    # Default test app: no Plex root configured, so none passed the startup check.
+    request = request_for(analyze(client, analyzer))
+    request.update(
+        collection_mode="audio" if destination == "plex_music" else "video",
+        destination=destination,
+    )
+    response = client.post("/api/v1/jobs", json=request)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "destination_unavailable"
+    assert response.json()["error"]["retryable"] is False
+    assert _row_count(settings) == 0
+
+
 @pytest.mark.parametrize("extra", [
     {"variant_id": "audio-best"}, {"source_url": "https://evil.example"},
     {"format_id": "137"}, {"raw_args": ["--exec", "evil"]}, {"item_profiles": []},

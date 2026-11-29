@@ -1,11 +1,29 @@
 import type { ReactNode } from "react";
 import type { NormalizedAnalysis, NormalizedFormat } from "../../api/analysis";
-import type { CollectionMode, OutputMediaKind, OutputProfile } from "../../api/jobs";
+import type {
+  CollectionMode,
+  JobDestination,
+  OutputMediaKind,
+  OutputProfile,
+} from "../../api/jobs";
 import { formatDuration } from "./format";
 import { platformIconUrl, platformLabel } from "./platforms";
 import { CollectionSelection } from "./CollectionSelection";
 import { OutputProfileSelect } from "./OutputProfileSelect";
 import { fileSizeLabel, type VideoQualityOption } from "./videoQuality";
+
+/** Plex destination state computed by the page from the backend settings. */
+export interface DestinationOptionState {
+  /** Configured and passed this startup's write check (backend). */
+  serverSelectable: boolean;
+  /** Selectable now: server-selectable and fits the current media kind. */
+  available: boolean;
+}
+
+const PLEX_DESTINATIONS = [
+  { target: "plex_music", label: "Plex Music", kindHint: "Audio only" },
+  { target: "plex_video", label: "Plex Videos", kindHint: "Video only" },
+] as const;
 
 interface AnalysisResultProps {
   result: NormalizedAnalysis;
@@ -33,6 +51,10 @@ interface AnalysisResultProps {
   onDeselectAllCollectionItems: () => void;
   onSelectCollectionMode: (mode: CollectionMode) => void;
   onSelectOutputProfile: (profile: OutputProfile) => void;
+  /** Effective destination posted with the job (App Library by default). */
+  destination: JobDestination;
+  destinationOptions: Record<"plex_music" | "plex_video", DestinationOptionState>;
+  onSelectDestination: (destination: JobDestination) => void;
   onDownload: () => void;
   onUseDetectedPlatform: (platform: string) => void;
 }
@@ -68,6 +90,9 @@ export function AnalysisResult({
   onDeselectAllCollectionItems,
   onSelectCollectionMode,
   onSelectOutputProfile,
+  destination,
+  destinationOptions,
+  onSelectDestination,
   onDownload,
   onUseDetectedPlatform,
 }: AnalysisResultProps) {
@@ -347,17 +372,44 @@ export function AnalysisResult({
           <fieldset className="destination-group">
             <legend>Save to</legend>
             <label className="destination-option">
-              <input type="radio" name="destination" value="app_library" defaultChecked />
+              <input
+                type="radio"
+                name="destination"
+                value="app_library"
+                checked={destination === "app_library"}
+                disabled={selectionPending}
+                onChange={() => onSelectDestination("app_library")}
+              />
               App Library
             </label>
-            <label className="destination-option destination-disabled">
-              <input type="radio" name="destination" disabled />
-              Plex Music (coming later)
-            </label>
-            <label className="destination-option destination-disabled">
-              <input type="radio" name="destination" disabled />
-              Plex Videos (coming later)
-            </label>
+            {PLEX_DESTINATIONS.map(({ target, label, kindHint }) => {
+              const option = destinationOptions[target];
+              const nameId = `destination-${target}-name`;
+              const hintId = `destination-${target}-hint`;
+              return (
+                <label
+                  key={target}
+                  className={
+                    option.available ? "destination-option" : "destination-option destination-disabled"
+                  }
+                >
+                  <input
+                    type="radio"
+                    name="destination"
+                    value={target}
+                    checked={destination === target}
+                    disabled={selectionPending || !option.available}
+                    aria-labelledby={nameId}
+                    aria-describedby={hintId}
+                    onChange={() => onSelectDestination(target)}
+                  />
+                  <span id={nameId}>{label}</span>
+                  <span id={hintId} className="quality-detail">
+                    {option.serverSelectable ? kindHint : "Not available — see Settings"}
+                  </span>
+                </label>
+              );
+            })}
             <label className="destination-option destination-disabled">
               <input type="radio" name="destination" disabled />
               This device (coming later)

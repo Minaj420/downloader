@@ -29,6 +29,7 @@ from app.domain.jobs import (
     ACTIVE_JOB_STATUSES,
     CLEAR_HISTORY_WARNING_EVENT_TYPE,
     CLEAR_HISTORY_WARNING_MESSAGE,
+    JOB_DESTINATIONS,
     ORIGINAL_OUTPUT_PROFILE,
     RETRY_QUEUED_EVENT_TYPE,
     RETRY_QUEUED_MESSAGE,
@@ -38,9 +39,11 @@ from app.domain.jobs import (
     JobErrorCode,
     JobStatus,
     OutputProfile,
+    destination_allows_media_kind,
     output_profile_allowed,
     single_job_retryable,
 )
+from app.domain.jobs import APP_LIBRARY_DESTINATION as APP_LIBRARY_DESTINATION
 from app.models.analysis import AnalysisSession
 from app.models.jobs import DownloadJob, JobItem
 from app.repositories import activity
@@ -59,7 +62,6 @@ from app.services.queue_manager import QueueManager
 from app.services.storage_service import StorageService
 from app.utils.datetime import utc_isoformat
 
-APP_LIBRARY_DESTINATION = "app_library"
 SKIP_EXISTING_POLICY = "skip"
 HISTORY_DEFAULT_LIMIT = 50
 HISTORY_MAX_LIMIT = 100
@@ -155,8 +157,15 @@ class JobService:
         collection_profile: CollectionProfile | None = None,
         output_profile: OutputProfile | None = None,
     ) -> DownloadJob:
-        if destination != APP_LIBRARY_DESTINATION:
+        # Destination rules are enforced here, independent of the UI
+        # (PRODUCT_SPEC §11): only known destinations; a Plex destination
+        # must be configured and have passed this startup's write check.
+        if destination not in JOB_DESTINATIONS:
             raise JobError(JobErrorCode.INVALID_DESTINATION)
+        if destination != APP_LIBRARY_DESTINATION and (
+            self._storage is None or not self._storage.destination_selectable(destination)
+        ):
+            raise JobError(JobErrorCode.DESTINATION_UNAVAILABLE, retryable=False)
         async with self._session_factory() as session:
             result = await session.execute(
                 select(AnalysisSession).where(
@@ -217,6 +226,9 @@ class JobService:
         )
         if not output_profile_allowed(media_kind or "", output):
             raise JobError(JobErrorCode.INVALID_PROFILE)
+        # Plex Music: audio only; Plex Videos: video only (single and collection).
+        if not destination_allows_media_kind(destination, media_kind or ""):
+            raise JobError(JobErrorCode.INVALID_DESTINATION)
         if selected is not None and output != ORIGINAL_OUTPUT_PROFILE:
             # Same pure plan the runner uses: an incompatible single source
             # fails before any row, Activity, publish or notify. Collection

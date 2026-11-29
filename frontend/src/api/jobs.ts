@@ -128,12 +128,52 @@ export function outputProfilesFor(kind: OutputMediaKind): readonly OutputProfile
   return kind === "audio" ? AUDIO_OUTPUT_PROFILES : VIDEO_OUTPUT_PROFILES;
 }
 
+/** Download destination ids (PRODUCT_SPEC §11); equal to the catalog storage types. */
+export type JobDestination = "app_library" | "plex_music" | "plex_video";
+
+export const DEFAULT_JOB_DESTINATION: JobDestination = "app_library";
+
+const DESTINATION_LABELS: Record<JobDestination, string> = {
+  app_library: "App Library",
+  plex_music: "Plex Music",
+  plex_video: "Plex Videos",
+};
+
+/**
+ * Shared display label of a job's persisted destination (PRODUCT_SPEC §11
+ * names). An unknown value is never presented as App Library.
+ */
+export function destinationLabel(destination: string): string {
+  return Object.hasOwn(DESTINATION_LABELS, destination)
+    ? DESTINATION_LABELS[destination as JobDestination]
+    : "the selected destination";
+}
+
+/** Completion line for a finished job: its real destination plus `final_path`. */
+export function savedToLabel(job: Pick<Job, "destination" | "final_path">): string {
+  return `Saved to ${destinationLabel(job.destination)}${job.final_path ? ` — ${job.final_path}` : ""}`;
+}
+
+/**
+ * Media kind a Plex destination accepts (Plex Music: audio only, Plex
+ * Videos: video only); App Library accepts both. The backend enforces the
+ * same rule; this only keeps the UI from offering an invalid choice.
+ */
+export function destinationAcceptsKind(
+  destination: JobDestination,
+  kind: OutputMediaKind | null,
+): boolean {
+  if (destination === "app_library") return true;
+  if (kind == null) return false;
+  return destination === "plex_music" ? kind === "audio" : kind === "video";
+}
+
 /** Existing single-format request: analysis plus one variant id. */
 export interface CreateSingleJobRequest {
   analysis_id: string;
   variant_id: string;
   output_profile?: OutputProfile;
-  destination: "app_library";
+  destination: JobDestination;
 }
 
 /**
@@ -147,7 +187,7 @@ export interface CreateCollectionJobRequest {
   collection_mode: CollectionMode;
   collection_profile?: CollectionProfile | null;
   output_profile?: OutputProfile;
-  destination: "app_library";
+  destination: JobDestination;
 }
 
 export type CreateJobRequest = CreateSingleJobRequest | CreateCollectionJobRequest;

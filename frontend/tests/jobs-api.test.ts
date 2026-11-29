@@ -4,6 +4,8 @@ import {
   cancelJob,
   CLEAR_PREVIEW_EXPIRED,
   confirmClearHistory,
+  DEFAULT_JOB_DESTINATION,
+  destinationAcceptsKind,
   getJob,
   previewClearHistory,
   listActiveJobs,
@@ -11,6 +13,22 @@ import {
   retryJob,
   type Job,
 } from "../src/api/jobs";
+
+describe("destinationAcceptsKind", () => {
+  it("mirrors the approved destination/media kind rule", () => {
+    expect(DEFAULT_JOB_DESTINATION).toBe("app_library");
+    expect(destinationAcceptsKind("app_library", "audio")).toBe(true);
+    expect(destinationAcceptsKind("app_library", "video")).toBe(true);
+    expect(destinationAcceptsKind("app_library", null)).toBe(true);
+    expect(destinationAcceptsKind("plex_music", "audio")).toBe(true);
+    expect(destinationAcceptsKind("plex_music", "video")).toBe(false);
+    expect(destinationAcceptsKind("plex_video", "video")).toBe(true);
+    expect(destinationAcceptsKind("plex_video", "audio")).toBe(false);
+    // No media kind yet (e.g. collection mode not chosen): no Plex.
+    expect(destinationAcceptsKind("plex_music", null)).toBe(false);
+    expect(destinationAcceptsKind("plex_video", null)).toBe(false);
+  });
+});
 
 function makeJob(id: string, overrides: Partial<Job> = {}): Job {
   return {

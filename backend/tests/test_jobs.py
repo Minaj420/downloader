@@ -58,6 +58,7 @@ def app_factory(
         ffmpeg: str | None = None,
         concurrency: int = 2,
         analyzer_result: dict | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> TestClient:
         if analyzer_result is not None:
             analyzer.result = analyzer_result
@@ -65,6 +66,7 @@ def app_factory(
             "download_concurrency": concurrency,
             "queue_poll_interval_seconds": 0.05,
             "progress_min_interval_seconds": 0.0,
+            **(extra or {}),
         }
         if yt_dlp is not None:
             overrides["yt_dlp_binary"] = yt_dlp
@@ -209,7 +211,30 @@ class TestJobCreation:
             assert response.status_code == 422
             assert response.json()["error"]["code"] == "invalid_variant"
 
-    def test_unsupported_destination_returns_422(self, app_factory: Any) -> None:
+    def test_unconfigured_plex_destination_is_rejected(
+        self, app_factory: Any, settings: Settings
+    ) -> None:
+        with app_factory(yt_dlp=fake_ytdlp_ok(app_factory.binaries)) as client:
+            analysis = create_analysis(client)
+
+            response = client.post(
+                "/api/v1/jobs",
+                json={
+                    "analysis_id": analysis["analysis_id"],
+                    "variant_id": AUDIO_VARIANT,
+                    "destination": "plex_music",
+                },
+            )
+
+            assert response.status_code == 422
+            error = response.json()["error"]
+            assert error["code"] == "destination_unavailable"
+            assert error["retryable"] is False
+            assert _row_count(settings, "download_jobs") == 0
+
+    def test_unknown_destination_returns_422(
+        self, app_factory: Any, settings: Settings
+    ) -> None:
         with app_factory(yt_dlp=fake_ytdlp_ok(app_factory.binaries)) as client:
             analysis = create_analysis(client)
 
@@ -218,12 +243,13 @@ class TestJobCreation:
                 json={
                     "analysis_id": analysis["analysis_id"],
                     "variant_id": MUXED_VARIANT,
-                    "destination": "plex_music",
+                    "destination": "device",
                 },
             )
 
             assert response.status_code == 422
             assert response.json()["error"]["code"] == "invalid_destination"
+            assert _row_count(settings, "download_jobs") == 0
 
     def test_wrong_owner_analysis_returns_404(
         self, app_factory: Any, settings: Settings
@@ -1591,6 +1617,209 @@ class TestRestartRecovery:
         assert final["status"] == "completed"
 
 
+def _plex_overrides(tmp_path: Path, *, create: bool = True) -> dict[str, Any]:
+    music, video = tmp_path / "plex-music", tmp_path / "plex-video"
+    if create:
+        music.mkdir()
+        video.mkdir()
+    return {"plex_music_dir": music, "plex_video_dir": video}
+
+
+def _media_file_rows(settings: Settings) -> list[tuple]:
+    with sqlite3.connect(settings.state_dir / "downloader.db") as connection:
+        return connection.execute(
+            "SELECT storage_type, path FROM media_files ORDER BY id"
+        ).fetchall()
+
+
+def _post_job(
+    client: TestClient, analysis: dict[str, Any], variant_id: str, destination: str
+) -> Any:
+    return client.post("/api/v1/jobs", json={
+        "analysis_id": analysis["analysis_id"],
+        "variant_id": variant_id,
+        "destination": destination,
+    })
+
+
+class TestPlexDestination:
+    """M7-PlexDownload single jobs (PRODUCT_SPEC §11): direct Plex targets."""
+
+    def test_audio_downloads_flat_into_plex_music_with_catalog(
+        self, app_factory: Any, settings: Settings, tmp_path: Path
+    ) -> None:
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            extra=extra,
+        ) as client:
+            analysis = create_analysis(client)
+            response = _post_job(client, analysis, AUDIO_VARIANT, "plex_music")
+            assert response.status_code == 200, response.json()
+            job = response.json()
+            assert job["destination"] == "plex_music"
+
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+            assert final["status"] == "completed", final
+            assert final["destination"] == "plex_music"
+            assert final["final_path"] == "Test Video.mp4"
+            library = client.get("/api/v1/library").json()
+
+        music = extra["plex_music_dir"]
+        assert sorted(os.listdir(music)) == ["Test Video.mp4"]
+        assert (music / "Test Video.mp4").read_text() == "fake media"
+        assert os.listdir(extra["plex_video_dir"]) == []
+        assert not list((settings.library_dir / "audio").iterdir())
+        assert _media_file_rows(settings) == [("plex_music", "Test Video.mp4")]
+        assert "Saved to Plex Music" in _activity_messages(settings, job["id"])
+        assert "Saved to App Library" not in _activity_messages(settings, job["id"])
+        [item] = library["items"]
+        assert [(copy["storage_type"], copy["path"]) for copy in item["media_files"]] == [
+            ("plex_music", "Test Video.mp4"),
+        ]
+        assert not (settings.staging_dir / job["id"]).exists()
+
+    def test_video_downloads_flat_into_plex_videos(
+        self, app_factory: Any, settings: Settings, tmp_path: Path
+    ) -> None:
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            extra=extra,
+        ) as client:
+            analysis = create_analysis(client)
+            job = _post_job(client, analysis, MUXED_VARIANT, "plex_video").json()
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+
+        assert final["status"] == "completed", final
+        assert sorted(os.listdir(extra["plex_video_dir"])) == [final["final_path"]]
+        assert os.listdir(extra["plex_music_dir"]) == []
+        assert _media_file_rows(settings) == [("plex_video", final["final_path"])]
+        assert "Saved to Plex Videos" in _activity_messages(settings, job["id"])
+
+    @pytest.mark.parametrize(
+        ("variant_id", "destination"),
+        [(AUDIO_VARIANT, "plex_video"), (MUXED_VARIANT, "plex_music"),
+         (VIDEO_ONLY_VARIANT, "plex_music")],
+    )
+    def test_incompatible_plex_destination_is_rejected(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        variant_id: str, destination: str,
+    ) -> None:
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=_plex_overrides(tmp_path),
+        ) as client:
+            analysis = create_analysis(client)
+            response = _post_job(client, analysis, variant_id, destination)
+
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "invalid_destination"
+        assert _row_count(settings, "download_jobs") == 0
+        assert _row_count(settings, "activity_events") == 0
+
+    def test_plex_failing_startup_check_is_rejected(
+        self, app_factory: Any, settings: Settings, tmp_path: Path
+    ) -> None:
+        # Configured but missing at startup: the write check fails.
+        extra = _plex_overrides(tmp_path, create=False)
+        with app_factory(yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=extra) as client:
+            analysis = create_analysis(client)
+            response = _post_job(client, analysis, AUDIO_VARIANT, "plex_music")
+
+        assert response.status_code == 422
+        body = response.json()["error"]
+        assert body["code"] == "destination_unavailable"
+        assert str(tmp_path) not in response.text
+        assert _row_count(settings, "download_jobs") == 0
+        assert not extra["plex_music_dir"].exists()
+
+    def test_root_replaced_after_startup_fails_clearly_without_fallback(
+        self, app_factory: Any, settings: Settings, tmp_path: Path
+    ) -> None:
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        music = extra["plex_music_dir"]
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            extra=extra,
+        ) as client:
+            # The startup check passed, but it does not guarantee later writes.
+            music.rename(tmp_path / "plex-music-old")
+            music.mkdir()
+            analysis = create_analysis(client)
+            job = _post_job(client, analysis, AUDIO_VARIANT, "plex_music").json()
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+            response = client.get(f"/api/v1/jobs/{job['id']}")
+
+        assert final["status"] == "failed"
+        assert final["error"]["code"] == "destination_unavailable"
+        assert final["error"]["retryable"] is True
+        assert str(tmp_path) not in response.text
+        assert os.listdir(music) == []
+        assert os.listdir(tmp_path / "plex-music-old") == []
+        assert not list((settings.library_dir / "audio").iterdir())
+        assert _media_file_rows(settings) == []
+        messages = _activity_messages(settings, job["id"])
+        assert all(str(tmp_path) not in message for message in messages)
+        assert not any(message.startswith("Saved to") for message in messages)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_unwritable_plex_root_at_run_time_is_a_path_free_disk_error(
+        self, app_factory: Any, settings: Settings, tmp_path: Path
+    ) -> None:
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        music = extra["plex_music_dir"]
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            extra=extra,
+        ) as client:
+            music.chmod(0o555)
+            try:
+                analysis = create_analysis(client)
+                job = _post_job(client, analysis, AUDIO_VARIANT, "plex_music").json()
+                final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+                response = client.get(f"/api/v1/jobs/{job['id']}")
+            finally:
+                music.chmod(0o755)
+
+        assert final["status"] == "failed"
+        assert final["error"]["code"] == "disk_write_failed"
+        assert str(tmp_path) not in response.text
+        assert os.listdir(music) == []
+        assert _media_file_rows(settings) == []
+
+    def test_retry_keeps_the_plex_destination(
+        self, app_factory: Any, settings: Settings, tmp_path: Path
+    ) -> None:
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        with app_factory(
+            yt_dlp=fake_ytdlp_slow(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            extra=extra,
+        ) as client:
+            analysis = create_analysis(client)
+            job = _post_job(client, analysis, AUDIO_VARIANT, "plex_music").json()
+            wait_for_job(client, job["id"], statuses={"downloading"})
+            assert client.post(f"/api/v1/jobs/{job['id']}/cancel").status_code == 200
+            wait_for_job(client, job["id"], statuses={"cancelled"})
+            assert client.portal is not None
+            client.portal.call(client.app.state.queue_manager.wait_for_attempt, job["id"])
+            fake_ytdlp_ok(binaries)  # same binary path, now succeeding
+
+            retried = client.post(f"/api/v1/jobs/{job['id']}/retry")
+            assert retried.status_code == 200, retried.json()
+            assert retried.json()["destination"] == "plex_music"
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+
+        assert final["status"] == "completed", final
+        assert final["destination"] == "plex_music"
+        assert sorted(os.listdir(extra["plex_music_dir"])) == ["Test Video.mp4"]
+        assert _media_file_rows(settings) == [("plex_music", "Test Video.mp4")]
+
+
 class TestJobErrorRetryabilityTaxonomy:
     @pytest.mark.parametrize(
         ("code", "expected"),
@@ -1601,6 +1830,9 @@ class TestJobErrorRetryabilityTaxonomy:
             ("cancelled", False),
             ("authentication_required", False),
             ("no_such_code", False),
+            # A Plex root unavailable at run time can be fixed and retried.
+            ("destination_unavailable", True),
+            ("invalid_destination", False),
         ],
     )
     def test_job_error_code_retryable(self, code: str, expected: bool) -> None:

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from app.services.storage_service import (
+    DestinationUnavailableError,
     MediaFileMissingError,
     MediaFileNotRegularError,
     MediaFileTargetChangedError,
@@ -2226,6 +2227,264 @@ class TestStorageFinalization:
             real_link(src, dst, **kwargs)
 
         monkeypatch.setattr(os, "link", synchronized_link)
+
+
+class TestPlexPlacement:
+    """M7-PlexDownload: flat publication under a startup-verified Plex root."""
+
+    def _storage(self, tmp_path: Path) -> tuple[StorageService, Path, Path]:
+        music, video = tmp_path / "plex-music", tmp_path / "plex-video"
+        music.mkdir()
+        video.mkdir()
+        storage = StorageService(
+            tmp_path / "staging", tmp_path / "library",
+            plex_music_root=music, plex_video_root=video,
+        )
+        storage.ensure_layout()
+        storage.initialize_delete_roots()
+        return storage, music, video
+
+    @staticmethod
+    def _staged(storage: StorageService, key: str = "job", name: str = "media.m4a") -> Path:
+        source = storage.job_staging_dir(key) / name
+        source.write_text("media")
+        return source
+
+    def test_audio_publishes_flat_into_plex_music_with_catalog_mapping(
+        self, tmp_path: Path
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+
+        result = asyncio.run(storage.place_final(
+            source, media_kind="audio", title="Song", staging_key="job",
+            destination="plex_music",
+        ))
+
+        assert result.storage_type == "plex_music"
+        assert result.relative_path == "Song.m4a"
+        assert sorted(os.listdir(music)) == ["Song.m4a"]
+        assert (music / "Song.m4a").read_text() == "media"
+        # No App Library copy, no media-kind directory in the Plex root.
+        assert not list((tmp_path / "library" / "audio").iterdir())
+        assert not source.exists()
+        # The catalog reader/verifier resolves the same mapping.
+        assert storage.verify_media_file(
+            "plex_music", result.relative_path, result.identity
+        ) == music.resolve() / "Song.m4a"
+
+    def test_video_child_publishes_flat_into_plex_videos(self, tmp_path: Path) -> None:
+        storage, _, video = self._storage(tmp_path)
+        source = self._staged(storage, "child", "media.mp4")
+
+        result = asyncio.run(storage.place_child_final(
+            "child", source, media_kind="video", title="Clip", source_order=3,
+            destination="plex_video",
+        ))
+
+        assert (result.storage_type, result.relative_path) == ("plex_video", "03 - Clip.mp4")
+        assert sorted(os.listdir(video)) == ["03 - Clip.mp4"]
+        assert not source.exists()
+        prepared = storage.prepare_media_file("plex_video", result.relative_path)
+        try:
+            assert prepared.identity == result.identity
+        finally:
+            prepared.close()
+
+    @pytest.mark.parametrize(
+        ("destination", "media_kind"), [("plex_music", "video"), ("plex_video", "audio")]
+    )
+    def test_mismatched_media_kind_fails_before_any_io(
+        self, tmp_path: Path, destination: str, media_kind: str
+    ) -> None:
+        storage, music, video = self._storage(tmp_path)
+        source = self._staged(storage)
+
+        with pytest.raises(StorageTargetError):
+            asyncio.run(storage.place_final(
+                source, media_kind=media_kind, title="Song", staging_key="job",
+                destination=destination,
+            ))
+        with pytest.raises(StorageTargetError):
+            asyncio.run(storage.place_child_final(
+                "job", source, media_kind=media_kind, title="Song",
+                destination=destination,
+            ))
+
+        assert source.read_text() == "media"
+        assert os.listdir(music) == [] and os.listdir(video) == []
+
+    def test_existing_plex_file_is_kept_and_next_name_published(
+        self, tmp_path: Path
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        existing = music / "Song.m4a"
+        existing.write_text("user file")
+        before = existing.stat()
+        source = self._staged(storage)
+
+        result = asyncio.run(storage.place_final(
+            source, media_kind="audio", title="Song", staging_key="job",
+            destination="plex_music",
+        ))
+
+        assert result.relative_path == "Song (2).m4a"
+        assert existing.read_text() == "user file"
+        after = existing.stat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_ino, before.st_size, before.st_mtime_ns
+        )
+        assert (music / "Song (2).m4a").read_text() == "media"
+
+    def test_cross_filesystem_copy_into_plex_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+        staged_identity = (source.stat().st_dev, source.stat().st_ino)
+        monkeypatch.setattr(os, "link", _exdev_for_source(os.link))
+
+        result = asyncio.run(storage.place_final(
+            source, media_kind="audio", title="Song", staging_key="job",
+            destination="plex_music",
+        ))
+
+        published = music / "Song.m4a"
+        assert published.read_text() == "media"
+        assert result.identity == (published.stat().st_dev, published.stat().st_ino)
+        assert result.identity != staged_identity  # a real copy, not the source inode
+        assert sorted(os.listdir(music)) == ["Song.m4a"]  # no leftover hidden temp
+        assert not source.exists()
+
+    def test_root_missing_at_startup_fails_closed_without_mkdir(
+        self, tmp_path: Path
+    ) -> None:
+        music = tmp_path / "plex-music"  # configured, never created
+        storage = StorageService(
+            tmp_path / "staging", tmp_path / "library", plex_music_root=music,
+        )
+        storage.ensure_layout()
+        storage.initialize_delete_roots()
+        source = self._staged(storage)
+
+        with pytest.raises(DestinationUnavailableError):
+            asyncio.run(storage.place_final(
+                source, media_kind="audio", title="Song", staging_key="job",
+                destination="plex_music",
+            ))
+
+        assert not music.exists()
+        assert source.read_text() == "media"
+        assert not list((tmp_path / "library" / "audio").iterdir())  # no fallback
+
+    def test_unconfigured_plex_root_fails_closed(self, tmp_path: Path) -> None:
+        storage = StorageService(tmp_path / "staging", tmp_path / "library")
+        storage.ensure_layout()
+        storage.initialize_delete_roots()
+        source = self._staged(storage, name="media.mp4")
+
+        with pytest.raises(DestinationUnavailableError):
+            asyncio.run(storage.place_child_final(
+                "job", source, media_kind="video", title="Clip",
+                destination="plex_video",
+            ))
+
+        assert source.read_text() == "media"
+        assert not list((tmp_path / "library" / "video").iterdir())
+
+    def test_root_replaced_after_startup_fails_closed(self, tmp_path: Path) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+        music.rename(tmp_path / "plex-music-old")
+        music.mkdir()  # same path, different directory
+
+        with pytest.raises(DestinationUnavailableError) as raised:
+            asyncio.run(storage.place_final(
+                source, media_kind="audio", title="Song", staging_key="job",
+                destination="plex_music",
+            ))
+
+        assert str(tmp_path) not in str(raised.value)
+        assert os.listdir(music) == []
+        assert os.listdir(tmp_path / "plex-music-old") == []
+        assert source.read_text() == "media"
+
+    def test_root_replaced_during_copy_publishes_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+        old_root = tmp_path / "plex-music-old"
+        real_copy = shutil.copyfileobj
+
+        def copy_then_swap(original: Any, copied: Any) -> None:
+            real_copy(original, copied)
+            music.rename(old_root)
+            music.mkdir()
+
+        monkeypatch.setattr(os, "link", _exdev_for_source(os.link))
+        monkeypatch.setattr(shutil, "copyfileobj", copy_then_swap)
+
+        with pytest.raises(DestinationUnavailableError):
+            asyncio.run(storage.place_final(
+                source, media_kind="audio", title="Song", staging_key="job",
+                destination="plex_music",
+            ))
+
+        assert os.listdir(music) == []
+        # Our own hidden temp in the held (old) root is removed; nothing visible.
+        assert os.listdir(old_root) == []
+        assert source.read_text() == "media"
+
+    def test_cancel_before_publish_leaves_plex_root_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+        cancelled = threading.Event()
+        real_copy = shutil.copyfileobj
+
+        def copy_then_cancel(original: Any, copied: Any) -> None:
+            real_copy(original, copied)
+            cancelled.set()  # arrives after the temp, before the visible link
+
+        monkeypatch.setattr(os, "link", _exdev_for_source(os.link))
+        monkeypatch.setattr(shutil, "copyfileobj", copy_then_cancel)
+
+        with pytest.raises(PlacementCancelled):
+            asyncio.run(storage.place_final(
+                source, media_kind="audio", title="Song", staging_key="job",
+                cancel_requested=cancelled.is_set, publish_guard=threading.Lock(),
+                destination="plex_music",
+            ))
+
+        assert os.listdir(music) == []
+        assert source.read_text() == "media"
+
+    def test_destination_selectable_follows_startup_capture_and_check(
+        self, tmp_path: Path
+    ) -> None:
+        storage, music, video = self._storage(tmp_path)
+        # Before the startup check ran, no Plex destination is selectable.
+        assert storage.destination_selectable("app_library") is True
+        assert storage.destination_selectable("plex_music") is False
+        storage.initialize_staging_root()
+        storage.probe_startup_writability()
+        assert storage.destination_selectable("plex_music") is True
+        assert storage.destination_selectable("plex_video") is True
+        assert storage.destination_selectable("device") is False
+
+        missing = StorageService(
+            tmp_path / "staging", tmp_path / "library",
+            plex_music_root=tmp_path / "absent",
+        )
+        missing.ensure_layout()
+        missing.initialize_delete_roots()
+        missing.initialize_staging_root()
+        missing.probe_startup_writability()
+        assert missing.destination_selectable("plex_music") is False
+        assert missing.destination_selectable("plex_video") is False  # unconfigured
+        assert music.is_dir() and video.is_dir()
 
 
 def _is_temp(name: Any) -> bool:

@@ -486,7 +486,8 @@ async def stage_child_completion(
         duration=duration_seconds, created_at=now,
     )
     media = MediaFile(
-        library_item_id=child.id, storage_type="app_library",
+        # The root storage actually published under (App Library or Plex).
+        library_item_id=child.id, storage_type=placement.storage_type,
         path=placement.relative_path, size_bytes=placement.size_bytes, created_at=now,
     )
     await stage_media_catalog_reference(

@@ -94,9 +94,10 @@ describe("SettingsPage", () => {
     const destinations = within(screen.getByRole("region", { name: "Destinations" })).getAllByRole("listitem");
     expect(destinations.map((item) => item.textContent)).toEqual([
       "App LibraryConfigured",
-      "Plex MusicConfigured — not selectable yet/volume1/Music",
+      "Plex MusicConfigured — not selectable (startup check did not pass)/volume1/Music",
       "Plex VideosNot configured",
     ]);
+    expect(screen.getByText(/Plex Music for audio, Plex Videos for video/)).toBeInTheDocument();
 
     const check = screen.getByRole("region", { name: "Startup storage check" });
     expect(within(check).getAllByText("Writable at startup")).toHaveLength(3);
@@ -114,6 +115,28 @@ describe("SettingsPage", () => {
     for (const observer of query?.observers ?? []) {
       expect(observer.options.refetchInterval).toBeUndefined();
     }
+  });
+
+  it("shows the backend's real selectability and only the allowed display path", async () => {
+    stubSettings(
+      jsonResponse(
+        settingsBody({
+          destinations: [
+            { target: "app_library", configured: true, selectable: true, display_path: null },
+            { target: "plex_music", configured: true, selectable: true, display_path: "/volume1/Music" },
+            { target: "plex_video", configured: true, selectable: true, display_path: null },
+          ],
+        }),
+      ),
+    );
+    renderPageAndWarning();
+
+    const region = await screen.findByRole("region", { name: "Destinations" });
+    expect(within(region).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "App LibraryConfigured",
+      "Plex MusicConfigured — selectable/volume1/Music",
+      "Plex VideosConfigured — selectable",
+    ]);
   });
 
   it("shows failed startup entries and the warning", async () => {

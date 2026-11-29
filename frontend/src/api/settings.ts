@@ -13,7 +13,7 @@ export type StartupProbeTarget = "staging" | DestinationTarget;
 export interface DestinationSettings {
   target: DestinationTarget;
   configured: boolean;
-  /** Plex stays not selectable in v0.1 even when configured. */
+  /** Plex: configured and passed this startup's write check (backend decision). */
   selectable: boolean;
   /** Explicit Plex display path only; never a raw container root. */
   display_path: string | null;
@@ -133,6 +133,17 @@ const REASON_LABELS = new Map<string, string>([
 /** Fixed, path-free reason tokens; an unknown token stays a generic failure. */
 export function startupReasonLabel(reason: string | null): string {
   return (reason != null ? REASON_LABELS.get(reason) : undefined) ?? "write check failed";
+}
+
+/**
+ * Whether the backend reports `target` as selectable. A missing, failed or
+ * malformed settings read never makes a Plex destination selectable.
+ */
+export function destinationSelectable(
+  settings: AppSettings | undefined,
+  target: DestinationTarget,
+): boolean {
+  return settings?.destinations.some((entry) => entry.target === target && entry.selectable) ?? false;
 }
 
 /** Failed entries of a completed startup check; none when unavailable. */

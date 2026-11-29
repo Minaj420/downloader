@@ -13,10 +13,11 @@ function conflictPolicyLabel(policy: string): string {
   return policy === "skip" ? "Skip Existing" : policy;
 }
 
+/** Real selectability as decided by the backend (configured + startup check). */
 function destinationState(destination: DestinationSettings): string {
   if (!destination.configured) return "Not configured";
-  if (!destination.selectable) return "Configured — not selectable yet";
-  return "Configured";
+  if (!destination.selectable) return "Configured — not selectable (startup check did not pass)";
+  return destination.target === "app_library" ? "Configured" : "Configured — selectable";
 }
 
 function SettingsDetails({ settings }: { settings: AppSettings }) {
@@ -98,6 +99,8 @@ export function SettingsPage() {
         Read-only. Maximum concurrent jobs and the Plex destinations come from the
         Compose/environment configuration; change them there and restart the application.
         The default destination and existing-file handling are fixed in this version.
+        A Plex destination can be chosen for new downloads only when it is configured and
+        passed the startup check: Plex Music for audio, Plex Videos for video.
       </p>
       {settings.isPending ? (
         <p className="placeholder" role="status">

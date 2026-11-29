@@ -903,10 +903,12 @@ describe("NewDownloadPage", () => {
     expect(within(selection).getByRole("group", { name: "Save to" })).toBeInTheDocument();
 
     // Preserved selection semantics: first format selected by default,
-    // App Library is the only selectable destination, Download is enabled.
+    // App Library is the default destination; without a readable settings
+    // snapshot no Plex destination is selectable; Download is enabled.
     expect(within(selection).getByRole("radio", { name: /Best Available/ })).toBeChecked();
     expect(within(selection).getByRole("radio", { name: "App Library" })).toBeChecked();
-    expect(within(selection).getByRole("radio", { name: "Plex Music (coming later)" })).toBeDisabled();
+    expect(within(selection).getByRole("radio", { name: "Plex Music" })).toBeDisabled();
+    expect(within(selection).getByRole("radio", { name: "Plex Videos" })).toBeDisabled();
     const download = within(selection).getByRole("button", { name: "Download" });
     expect(download).toBeEnabled();
   });
@@ -1187,6 +1189,170 @@ describe("NewDownloadPage", () => {
       variant_id: "video-720",
       output_profile: "original",
       destination: "app_library",
+    });
+  });
+
+  it.each([
+    ["app_library", "App Library", "video/Test Video.mp4"],
+    ["plex_music", "Plex Music", "Test Video.webm"],
+    ["plex_video", "Plex Videos", "Test Video.mp4"],
+  ])("reports completion with the job's real %s destination and final path", async (destination, label, finalPath) => {
+    jobFlowHandler();
+    const { user } = await renderNewDownload();
+    await createQueuedJob(user);
+
+    act(() => FakeEventSource.current?.emit("job.completed", {
+      ...queuedJob, destination, status: "completed", final_path: finalPath,
+      updated_at: "2026-09-28T12:00:05Z",
+    }));
+
+    const result = await screen.findByText(`Saved to ${label} — ${finalPath}`);
+    expect(result).toHaveAttribute("role", "status");
+    if (destination !== "app_library") {
+      expect(screen.queryByText(/Saved to App Library/)).not.toBeInTheDocument();
+    }
+  });
+
+  it("reports completion without a final path suffix when none is known", async () => {
+    jobFlowHandler();
+    const { user } = await renderNewDownload();
+    await createQueuedJob(user);
+
+    act(() => FakeEventSource.current?.emit("job.completed", {
+      ...queuedJob, destination: "plex_music", status: "completed", final_path: null,
+      updated_at: "2026-09-28T12:00:05Z",
+    }));
+
+    expect(await screen.findByText("Saved to Plex Music")).toBeInTheDocument();
+  });
+
+  describe("Plex destinations", () => {
+    const AUDIO_NAME = "WEBM · opus · ~160 kbps · 3.9 MiB";
+
+    function settingsFor(music: boolean, video: boolean) {
+      return {
+        max_concurrent_jobs: 2,
+        default_destination: "app_library",
+        conflict_policy: "skip",
+        destinations: [
+          { target: "app_library", configured: true, selectable: true, display_path: null },
+          { target: "plex_music", configured: true, selectable: music, display_path: null },
+          { target: "plex_video", configured: true, selectable: video, display_path: null },
+        ],
+        startup_storage_check: { status: "completed", results: [] },
+      };
+    }
+
+    function plexHandler(music = true, video = true) {
+      stubEventSource();
+      return stubFetch((url, init) => {
+        if (url === "/api/v1/health") {
+          return Promise.resolve(jsonResponse({ status: "ok", database: "ok" }));
+        }
+        if (url === "/api/v1/settings") return Promise.resolve(jsonResponse(settingsFor(music, video)));
+        if (url === "/api/v1/analysis") return Promise.resolve(jsonResponse(singleResult));
+        if (url === "/api/v1/jobs" && init?.method === "POST") {
+          return Promise.resolve(jsonResponse(queuedJob));
+        }
+        if (url.endsWith("/activity")) return Promise.resolve(jsonResponse({ events: [] }));
+        return Promise.reject(new Error(`Unexpected fetch: ${url} ${init?.method ?? "GET"}`));
+      });
+    }
+
+    function postedDestination(fetchMock: ReturnType<typeof stubFetch>) {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/v1/jobs" && init?.method === "POST",
+      );
+      return JSON.parse(String(call?.[1]?.body)).destination;
+    }
+
+    const saveTo = () => screen.getByRole("group", { name: "Save to" });
+    const radio = (name: string) => within(saveTo()).getByRole("radio", { name });
+
+    it("offers only the Plex destination that fits the media kind and posts it", async () => {
+      const fetchMock = plexHandler();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+
+      // Video default: Plex Videos fits, Plex Music does not.
+      await waitFor(() => expect(radio("Plex Videos")).toBeEnabled());
+      expect(radio("App Library")).toBeChecked();
+      expect(radio("Plex Music")).toBeDisabled();
+      expect(radio("Plex Music")).toHaveAccessibleDescription("Audio only");
+      expect(radio("Plex Videos")).toHaveAccessibleDescription("Video only");
+
+      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      expect(radio("Plex Music")).toBeEnabled();
+      expect(radio("Plex Videos")).toBeDisabled();
+      await user.click(radio("Plex Music"));
+      expect(radio("Plex Music")).toBeChecked();
+
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      expect(await screen.findByText("Queued")).toBeInTheDocument();
+      expect(postedDestination(fetchMock)).toBe("plex_music");
+    });
+
+    it("posts Plex Videos for a video variant", async () => {
+      const fetchMock = plexHandler();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+
+      await waitFor(() => expect(radio("Plex Videos")).toBeEnabled());
+      await user.click(radio("Plex Videos"));
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      expect(await screen.findByText("Queued")).toBeInTheDocument();
+      expect(postedDestination(fetchMock)).toBe("plex_video");
+    });
+
+    it("returns to App Library when the media kind changes and does not restore Plex", async () => {
+      const fetchMock = plexHandler();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+
+      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      await user.click(radio("Plex Music"));
+      expect(radio("Plex Music")).toBeChecked();
+
+      // Audio -> video: the Plex Music choice no longer fits.
+      await user.click(screen.getByRole("radio", { name: "Up to 720p" }));
+      expect(radio("App Library")).toBeChecked();
+      expect(radio("Plex Music")).toBeDisabled();
+      // Back to audio: the dropped choice never comes back.
+      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      expect(radio("App Library")).toBeChecked();
+      expect(radio("Plex Music")).not.toBeChecked();
+
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      expect(await screen.findByText("Queued")).toBeInTheDocument();
+      expect(postedDestination(fetchMock)).toBe("app_library");
+    });
+
+    it("returns to App Library on a new analysis of the same draft", async () => {
+      plexHandler();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      await waitFor(() => expect(radio("Plex Videos")).toBeEnabled());
+      await user.click(radio("Plex Videos"));
+      expect(radio("Plex Videos")).toBeChecked();
+
+      await user.click(screen.getByRole("button", { name: "Analyze" }));
+      await waitFor(() => expect(radio("App Library")).toBeChecked());
+      expect(radio("Plex Videos")).not.toBeChecked();
+    });
+
+    it("keeps a Plex destination that is not selectable on the server unavailable", async () => {
+      plexHandler(false, false);
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+
+      await waitFor(() =>
+        expect(radio("Plex Music")).toHaveAccessibleDescription("Not available — see Settings"),
+      );
+      expect(radio("Plex Music")).toBeDisabled();
+      expect(radio("Plex Videos")).toBeDisabled();
+      expect(radio("App Library")).toBeChecked();
     });
   });
 

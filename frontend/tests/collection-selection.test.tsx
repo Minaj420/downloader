@@ -382,6 +382,22 @@ const singleJob: Job = {
 interface CollectionFlowOptions {
   analysis?: () => Promise<Response>;
   create?: () => Promise<Response>;
+  /** Read-only settings body; absent: the settings read fails (no Plex). */
+  settings?: unknown;
+}
+
+function plexSettings(selectable = true) {
+  return {
+    max_concurrent_jobs: 2,
+    default_destination: "app_library",
+    conflict_policy: "skip",
+    destinations: [
+      { target: "app_library", configured: true, selectable: true, display_path: null },
+      { target: "plex_music", configured: true, selectable, display_path: null },
+      { target: "plex_video", configured: true, selectable, display_path: null },
+    ],
+    startup_storage_check: { status: "completed", results: [] },
+  };
 }
 
 function collectionFlowHandler(options: CollectionFlowOptions = {}) {
@@ -389,6 +405,9 @@ function collectionFlowHandler(options: CollectionFlowOptions = {}) {
   return stubFetch((url, init) => {
     if (url === "/api/v1/health") {
       return Promise.resolve(jsonResponse({ status: "ok", database: "ok" }));
+    }
+    if (url === "/api/v1/settings" && options.settings !== undefined) {
+      return Promise.resolve(jsonResponse(options.settings));
     }
     if (url === "/api/v1/analysis") {
       return options.analysis?.() ?? Promise.resolve(jsonResponse(analysis));
@@ -508,6 +527,82 @@ describe("CollectionSelection", () => {
       collection_profile: { kind: "original_best_available" },
       output_profile: "original",
       destination: "app_library",
+    });
+  });
+
+  describe("Plex destinations", () => {
+    const saveTo = () => screen.getByRole("group", { name: "Save to" });
+    const radio = (name: string) => within(saveTo()).getByRole("radio", { name });
+
+    it("needs an explicit mode before a Plex destination is offered", async () => {
+      collectionFlowHandler({ settings: plexSettings() });
+      const { user } = await renderNewDownload();
+      await analyzeCollection(user);
+
+      // No mode yet: no media kind, so neither Plex destination fits.
+      expect(radio("App Library")).toBeChecked();
+      expect(radio("Plex Music")).toBeDisabled();
+      expect(radio("Plex Videos")).toBeDisabled();
+
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      expect(radio("Plex Videos")).toBeDisabled();
+    });
+
+    it.each([
+      ["Audio", "Plex Music", "plex_music"],
+      ["Video", "Plex Videos", "plex_video"],
+    ])("posts %s mode with %s", async (mode, label, destination) => {
+      const fetchMock = collectionFlowHandler({ settings: plexSettings() });
+      const { user } = await renderNewDownload();
+      await analyzeCollection(user);
+
+      await user.click(screen.getByRole("radio", { name: mode }));
+      await waitFor(() => expect(radio(label)).toBeEnabled());
+      await user.click(radio(label));
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+
+      expect(createRequests(fetchMock)).toHaveLength(1);
+      const body = createBody(createRequests(fetchMock)[0]);
+      expect(body.collection_mode).toBe(mode.toLowerCase());
+      expect(body.destination).toBe(destination);
+    });
+
+    it("returns to App Library on a mode change and never restores the old Plex choice", async () => {
+      const fetchMock = collectionFlowHandler({ settings: plexSettings() });
+      const { user } = await renderNewDownload();
+      await analyzeCollection(user);
+
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      await user.click(radio("Plex Music"));
+      expect(radio("Plex Music")).toBeChecked();
+
+      await user.click(screen.getByRole("radio", { name: "Video" }));
+      expect(radio("App Library")).toBeChecked();
+      expect(radio("Plex Music")).toBeDisabled();
+      expect(radio("Plex Videos")).toBeEnabled();
+
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      expect(radio("App Library")).toBeChecked();
+
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+      expect(createBody(createRequests(fetchMock)[0]).destination).toBe("app_library");
+    });
+
+    it("keeps Plex unavailable when the backend does not report it selectable", async () => {
+      collectionFlowHandler({ settings: plexSettings(false) });
+      const { user } = await renderNewDownload();
+      await analyzeCollection(user);
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+
+      await waitFor(() =>
+        expect(radio("Plex Music")).toHaveAccessibleDescription("Not available — see Settings"),
+      );
+      expect(radio("Plex Music")).toBeDisabled();
+      expect(radio("App Library")).toBeChecked();
     });
   });
 

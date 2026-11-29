@@ -24,6 +24,7 @@ from app.domain.jobs import (
     JobError,
     JobErrorCode,
     JobStatus,
+    destination_allows_media_kind,
     output_profile_allowed,
 )
 from app.domain.platforms import detect_platform
@@ -41,6 +42,7 @@ from app.services.collection_persistence import (
 from app.services.collection_profile_resolver import resolve_native_child
 from app.services.conversion_plan import plan_conversion, resolve_output_profile
 from app.services.job_runner import (
+    _DESTINATION_UNAVAILABLE_DETAIL,
     _FFMPEG_KIND_TO_JOB_CODE,
     _REMUX_FALLBACK_SAVED,
     _TAG_FALLBACK_SAVED,
@@ -48,7 +50,12 @@ from app.services.job_runner import (
     _text_tag_editor,
 )
 from app.services.prepared_media import OriginalRemux, measure_final_dimensions, prepare_media
-from app.services.storage_service import PlacementCancelled, StagedEditResult, StorageService
+from app.services.storage_service import (
+    DestinationUnavailableError,
+    PlacementCancelled,
+    StagedEditResult,
+    StorageService,
+)
 from app.services.text_tags import intended_text_tags
 
 logger = logging.getLogger(__name__)
@@ -274,6 +281,16 @@ class _ChildExecution:
                     detail=f"output profile {output!r} does not fit "
                     f"{parent.collection_mode!r} collections",
                 )
+            # Parent-level destination (kept by Retry/recovery) must fit the
+            # collection mode; fail this child closed before the probe.
+            if not destination_allows_media_kind(
+                parent.destination, parent.collection_mode or ""
+            ):
+                raise JobError(
+                    JobErrorCode.INVALID_DESTINATION,
+                    detail=f"destination {parent.destination!r} does not fit "
+                    f"{parent.collection_mode!r} collections",
+                )
             await self.check()
             source = await self.deps.analyzer.probe_child(child.source_url)
             await self.check()
@@ -374,6 +391,8 @@ class _ChildExecution:
                                           else dimensions.short_edge),
                         # The verified, still pinned inode must be the one published.
                         source_identity=None if selection is None else selection.identity,
+                        # Persisted parent destination; no fallback to another root.
+                        destination=parent.destination,
                     )
                 finally:
                     self.placing = False
@@ -440,6 +459,10 @@ class _ChildExecution:
             raise
         except OSError as exc:
             raise JobError(JobErrorCode.DISK_WRITE_FAILED, detail=repr(exc)) from exc
+        except DestinationUnavailableError as exc:
+            raise JobError(
+                JobErrorCode.DESTINATION_UNAVAILABLE, detail=_DESTINATION_UNAVAILABLE_DETAIL,
+            ) from exc
         except Exception as exc:
             raise JobError(JobErrorCode.INTERNAL_ERROR, detail=repr(exc)) from exc
         finally:

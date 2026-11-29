@@ -94,7 +94,7 @@ class TestEffectiveValues:
         }
 
     @pytest.mark.parametrize("video_display", [None, "", "   "])
-    def test_configured_plex_is_not_selectable_and_shows_only_explicit_display_path(
+    def test_configured_writable_plex_is_selectable_and_shows_only_explicit_display_path(
         self, settings: Settings, analyzer: FakeAnalyzer, tmp_path: Path,
         video_display: str | None,
     ) -> None:
@@ -113,12 +113,38 @@ class TestEffectiveValues:
         destinations = _destinations(body)
         assert destinations["plex_music"] == {
             "target": "plex_music", "configured": True,
-            "selectable": False, "display_path": "/volume1/Music",
+            "selectable": True, "display_path": "/volume1/Music",
         }
         assert destinations["plex_video"] == {
             "target": "plex_video", "configured": True,
-            "selectable": False, "display_path": None,
+            "selectable": True, "display_path": None,
         }
+
+    def test_plex_with_failed_or_missing_startup_check_is_not_selectable(
+        self, settings: Settings, analyzer: FakeAnalyzer, tmp_path: Path,
+    ) -> None:
+        music, video = tmp_path / "plex-music", tmp_path / "plex-video"
+        music.mkdir()
+        video.mkdir()
+        overrides: dict[str, Any] = {"plex_music_dir": music, "plex_video_dir": video}
+        application = build_application(settings, analyzer, overrides)
+        with TestClient(application) as client:
+            # Stored snapshot only: a failed Plex Music entry and no Plex
+            # Videos entry are both "not selectable"; nothing is re-probed.
+            application.state.startup_storage_probe = (
+                StartupProbeResult("staging", True, None),
+                StartupProbeResult("app_library", True, None),
+                StartupProbeResult("plex_music", False, "write_failed"),
+            )
+            body = _get(client)
+            destinations = _destinations(body)
+            assert destinations["plex_music"]["selectable"] is False
+            assert destinations["plex_video"]["selectable"] is False
+            assert destinations["app_library"]["selectable"] is True
+            application.state.startup_storage_probe = None
+            unavailable = _destinations(_get(client))
+        assert unavailable["plex_music"]["selectable"] is False
+        assert unavailable["plex_video"]["selectable"] is False
 
     def test_no_raw_paths_or_other_configuration(
         self, settings: Settings, analyzer: FakeAnalyzer, tmp_path: Path,
@@ -200,6 +226,7 @@ class TestStartupSnapshot:
             {"target": "plex_music", "ok": False, "reason": "root_unavailable"},
         ]
         assert _destinations(body)["plex_music"]["configured"] is True
+        assert _destinations(body)["plex_music"]["selectable"] is False
         assert str(tmp_path) not in response.text
         assert not music.exists()
 

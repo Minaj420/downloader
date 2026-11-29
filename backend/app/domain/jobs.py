@@ -39,6 +39,7 @@ class JobErrorCode(StrEnum):
     INVALID_SELECTION = "invalid_selection"
     INVALID_PROFILE = "invalid_profile"
     INVALID_DESTINATION = "invalid_destination"
+    DESTINATION_UNAVAILABLE = "destination_unavailable"
     INVALID_STATE = "invalid_state"
     UNSUPPORTED_URL = "unsupported_url"
     YT_DLP_MISSING = "yt_dlp_missing"
@@ -69,6 +70,10 @@ _RETRYABLE_JOB_CODES = frozenset(
         JobErrorCode.POST_PROCESSING_FAILED,
         JobErrorCode.ANALYSIS_EXPIRED,
         JobErrorCode.INTERRUPTED_BY_RESTART,
+        # Runtime only: a Plex root missing/changed since startup can be fixed
+        # (mount, restart) and retried to the same destination. Job creation
+        # rejects with an explicit non-retryable body.
+        JobErrorCode.DESTINATION_UNAVAILABLE,
     }
 )
 
@@ -79,6 +84,7 @@ _HTTP_STATUS_BY_CODE: dict[JobErrorCode, int] = {
     JobErrorCode.INVALID_SELECTION: 422,
     JobErrorCode.INVALID_PROFILE: 422,
     JobErrorCode.INVALID_DESTINATION: 422,
+    JobErrorCode.DESTINATION_UNAVAILABLE: 422,
     JobErrorCode.INVALID_STATE: 409,
 }
 
@@ -89,7 +95,14 @@ _MESSAGES_BY_CODE: dict[JobErrorCode, str] = {
         "The selected format is not available for this analysis. "
         "Analyze the URL again and pick one of the offered formats."
     ),
-    JobErrorCode.INVALID_DESTINATION: "This destination is not supported yet.",
+    JobErrorCode.INVALID_DESTINATION: (
+        "This destination does not fit this download. Plex Music accepts audio "
+        "only and Plex Videos video only; App Library accepts both."
+    ),
+    JobErrorCode.DESTINATION_UNAVAILABLE: (
+        "The selected Plex folder is not available. It must be configured and "
+        "writable when Downloader starts; check the mount and restart Downloader."
+    ),
     JobErrorCode.INVALID_SELECTION: (
         "Select 1 to 200 distinct available items from this analysis snapshot."
     ),
@@ -187,6 +200,26 @@ class ClearHistoryError(Exception):
         self.http_status = self._STATUS[code]
         self.retryable = False
         super().__init__(self.message)
+
+
+# Download destinations (PRODUCT_SPEC §11). Values equal the catalog storage
+# types; Plex Music takes audio only and Plex Videos video only, single and
+# collection alike, while App Library takes both and stays the default.
+APP_LIBRARY_DESTINATION = "app_library"
+PLEX_DESTINATION_MEDIA_KINDS: dict[str, str] = {
+    "plex_music": "audio",
+    "plex_video": "video",
+}
+JOB_DESTINATIONS = frozenset({APP_LIBRARY_DESTINATION, *PLEX_DESTINATION_MEDIA_KINDS})
+
+
+def destination_allows_media_kind(destination: str, media_kind: str) -> bool:
+    """Whether ``destination`` accepts ``media_kind`` (``audio``/``video``)."""
+    if media_kind not in {"audio", "video"}:
+        return False
+    if destination == APP_LIBRARY_DESTINATION:
+        return True
+    return PLEX_DESTINATION_MEDIA_KINDS.get(destination) == media_kind
 
 
 def job_error_code_retryable(code: str) -> bool:

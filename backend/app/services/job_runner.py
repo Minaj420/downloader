@@ -31,6 +31,7 @@ from app.domain.jobs import (
     JobError,
     JobErrorCode,
     JobStatus,
+    destination_allows_media_kind,
 )
 from app.domain.library import MediaStorageType
 from app.integrations.ffmpeg import (
@@ -67,6 +68,7 @@ from app.services.job_mapping import job_to_dto
 from app.services.library_service import stage_media_catalog_reference
 from app.services.prepared_media import OriginalRemux, measure_final_dimensions, prepare_media
 from app.services.storage_service import (
+    DestinationUnavailableError,
     MediaFileMissingError,
     MediaFileNotRegularError,
     MediaFileTargetChangedError,
@@ -115,6 +117,15 @@ _REMUX_FALLBACK_SAVED = (
 _TAG_FALLBACK_SAVED = (
     "Music tags could not be written — saved the file without the new tags."
 )
+
+# Fixed Activity per destination (PRODUCT_SPEC §11 names).
+_SAVED_MESSAGES: dict[str, str] = {
+    MediaStorageType.APP_LIBRARY.value: "Saved to App Library",
+    MediaStorageType.PLEX_MUSIC.value: "Saved to Plex Music",
+    MediaStorageType.PLEX_VIDEO.value: "Saved to Plex Videos",
+}
+# Path-free private detail for a Plex root that is not the startup root.
+_DESTINATION_UNAVAILABLE_DETAIL = "destination root unavailable or changed since startup"
 
 _DETAIL_LIMIT = 4_000
 _TERMINATION_GRACE_SECONDS = 5.0
@@ -217,7 +228,9 @@ def build_app_library_catalog(
     )
     media_file = MediaFile(
         library_item_id=item.id,
-        storage_type=MediaStorageType.APP_LIBRARY.value,
+        # The root the storage boundary actually published under (App
+        # Library or a Plex root) with its storage-controlled relative path.
+        storage_type=placement.storage_type,
         path=placement.relative_path,
         size_bytes=placement.size_bytes,
         created_at=now,
@@ -357,6 +370,10 @@ class _JobExecution:
             await self._fail(JobError(JobErrorCode.CANCELLED))
         except OSError as exc:
             await self._fail(JobError(JobErrorCode.DISK_WRITE_FAILED, detail=repr(exc)))
+        except DestinationUnavailableError:
+            await self._fail(JobError(
+                JobErrorCode.DESTINATION_UNAVAILABLE, detail=_DESTINATION_UNAVAILABLE_DETAIL,
+            ))
         except asyncio.CancelledError:
             await self._fail(JobError(JobErrorCode.INTERRUPTED_BY_RESTART))
             raise
@@ -378,6 +395,14 @@ class _JobExecution:
             analysis.normalized_result_json
         )
         selected, companion = resolve_variant(normalized, record.variant_id)
+        media_kind = "audio" if selected.kind == "audio_only" else "video"
+        # The persisted destination (kept by Retry/recovery) must still fit
+        # the media kind; fail closed before staging and any media I/O.
+        if not destination_allows_media_kind(record.destination, media_kind):
+            raise JobError(
+                JobErrorCode.INVALID_DESTINATION,
+                detail=f"destination {record.destination!r} does not accept {media_kind}",
+            )
         # Pure check: incompatible source/profile or missing companion fails
         # before the staging update and any media I/O.
         plan = (
@@ -462,7 +487,6 @@ class _JobExecution:
         try:
             await self._check_cancelled()
             await self._set_status(JobStatus.FINALIZING, "Finalizing")
-            media_kind = "audio" if selected.kind == "audio_only" else "video"
             placement = await self._deps.storage.place_final(
                 media_file if selection is None else selection.path,
                 media_kind=media_kind,
@@ -475,12 +499,14 @@ class _JobExecution:
                 staging_key=self._job_id,
                 # The verified, still pinned inode must be the one published.
                 source_identity=None if selection is None else selection.identity,
+                # Persisted job destination; no fallback to another root.
+                destination=record.destination,
             )
         finally:
             if selection is not None:
                 # Closes the pin; only an unpublished own copy is unlinked.
                 selection.discard()
-        await self._activity("Saved to App Library")
+        await self._activity(_SAVED_MESSAGES[placement.storage_type])
 
         await self._complete(
             record, normalized, selected, placement, plan,

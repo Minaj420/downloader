@@ -127,6 +127,22 @@ describe("collection progress and parent controls", () => {
     expect(errors.mock.calls.flat().join(" ")).not.toMatch(/same key|unique.*key/);
   });
 
+  it.each([
+    ["app_library", "App Library"],
+    ["plex_music", "Plex Music"],
+    ["plex_video", "Plex Videos"],
+  ])("reports a completed collection with the parent's real %s destination", async (destination, label) => {
+    harness({ create: () => ({ ...base, destination, status: "completed", completed_items: 3,
+      progress: { ...progress, percent: 100 },
+      items: [item("a", 0, "completed"), item("b", 4, "completed"), item("c", 9, "completed")] }) });
+    await start();
+    // Collection parents carry no final_path: no suffix is invented.
+    expect(screen.getByText(`Saved to ${label}`)).toHaveClass("job-result");
+    if (destination !== "app_library") {
+      expect(screen.queryByText(/Saved to App Library/)).not.toBeInTheDocument();
+    }
+  });
+
   it.each(["mixed", "all failed", "almost complete"])("keeps truthful terminal %s counts and errors", async (kind) => {
     const count = kind === "all failed" ? 0 : kind === "mixed" ? 2 : 1999;
     const total = kind === "almost complete" ? 2000 : 3;

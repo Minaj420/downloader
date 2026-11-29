@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 from app.config import Settings
 from app.services.job_service import APP_LIBRARY_DESTINATION, SKIP_EXISTING_POLICY
-from app.services.storage_service import StartupProbeResult
+from app.services.storage_service import StartupProbeResult, startup_target_ok
 
 router = APIRouter(tags=["settings"])
 
@@ -31,7 +31,8 @@ class _ResponseModel(BaseModel):
 class DestinationSettings(_ResponseModel):
     target: DestinationTarget
     configured: bool
-    # Plex is not selectable for downloads yet, even when configured.
+    # Plex is selectable only when configured and its stored startup write
+    # check passed (same rule job creation enforces; PRODUCT_SPEC §11).
     selectable: bool
     # Explicitly configured display path of a configured Plex root only.
     display_path: str | None
@@ -63,14 +64,20 @@ def _effective_concurrency(settings: Settings) -> int:
 
 
 def _plex_destination(
-    target: DestinationTarget, root: Path | None, display_path: str | None
+    target: DestinationTarget,
+    root: Path | None,
+    display_path: str | None,
+    snapshot: tuple[StartupProbeResult, ...] | None,
 ) -> DestinationSettings:
     configured = root is not None
     # Only an explicitly set display path; the raw root is never returned.
     explicit = display_path is not None and display_path.strip() != ""
     shown = display_path if configured and explicit else None
     return DestinationSettings(
-        target=target, configured=configured, selectable=False, display_path=shown
+        target=target,
+        configured=configured,
+        selectable=configured and startup_target_ok(snapshot, target),
+        display_path=shown,
     )
 
 
@@ -101,10 +108,12 @@ async def get_app_settings(request: Request) -> SettingsResponse:
                 target="app_library", configured=True, selectable=True, display_path=None
             ),
             _plex_destination(
-                "plex_music", settings.plex_music_dir, settings.plex_music_display_path
+                "plex_music", settings.plex_music_dir, settings.plex_music_display_path,
+                snapshot,
             ),
             _plex_destination(
-                "plex_video", settings.plex_video_dir, settings.plex_video_display_path
+                "plex_video", settings.plex_video_dir, settings.plex_video_display_path,
+                snapshot,
             ),
         ],
         startup_storage_check=_startup_check(snapshot),
