@@ -1,6 +1,7 @@
 """Real migrations against isolated temporary SQLite databases only."""
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from alembic import command
@@ -8,11 +9,16 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import (
     CheckConstraint,
+    Connection,
     DefaultClause,
+    Engine,
     UniqueConstraint,
     create_engine,
+    event,
+    exc,
     inspect,
     text,
+    update,
 )
 from sqlalchemy.orm import Session
 
@@ -69,6 +75,7 @@ def test_upgrade_0004_preserves_every_legacy_single_field(tmp_path: Path) -> Non
             assert job.status == old["status"] and job.variant_id == old["variant_id"]
             assert job.final_path == old["final_path"] and job.job_type == "single"
             assert job.output_profile is None
+            assert job.library_copy_requested is False
     with engine.connect() as connection:
         after = [dict(row) for row in connection.execute(
             text("SELECT * FROM download_jobs ORDER BY id")
@@ -209,7 +216,9 @@ def test_0007_adds_nullable_output_profile_preserving_0006_rows_and_downgrades(
         assert str(column["type"]) == "VARCHAR(16)"
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0007"
     with Session(engine) as session:
-        assert {job.id: job.output_profile for job in session.query(DownloadJob)} == {
+        # Column-scoped: the full current ORM row includes later revisions' columns.
+        rows = session.query(DownloadJob.id, DownloadJob.output_profile)
+        assert {job_id: profile for job_id, profile in rows} == {
             "parent": None, "single": None,
         }
     config = Config()
@@ -225,6 +234,289 @@ def test_0007_adds_nullable_output_profile_preserving_0006_rows_and_downgrades(
         }
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0006"
     engine.dispose()
+
+
+_DOMAIN_TABLES = ("download_jobs", "job_items", "library_items", "media_files", "activity_events")
+
+
+def _snapshot(connection: Connection) -> dict[str, list[dict[str, Any]]]:
+    return {table: [dict(row) for row in connection.execute(
+        text(f"SELECT * FROM {table} ORDER BY rowid")
+    ).mappings()] for table in _DOMAIN_TABLES}
+
+
+def _schema(database: Path) -> dict[str, Any]:
+    engine = create_engine(f"sqlite:///{database}")
+    inspector = inspect(engine)
+    schema = {table: {
+        "columns": [(c["name"], str(c["type"]), c["nullable"], c["default"])
+                    for c in inspector.get_columns(table)],
+        "pk": inspector.get_pk_constraint(table)["constrained_columns"],
+        "fks": inspector.get_foreign_keys(table),
+        "indexes": sorted((i["name"] or "", tuple(i["column_names"]), bool(i["unique"]))
+                          for i in inspector.get_indexes(table)),
+        "uniques": sorted((u["name"] or "", tuple(u["column_names"]))
+                          for u in inspector.get_unique_constraints(table)),
+        "checks": sorted((c["name"] or "", c["sqltext"])
+                         for c in inspector.get_check_constraints(table)),
+    } for table in inspector.get_table_names()}
+    engine.dispose()
+    return schema
+
+
+def _alembic_config(database: Path) -> Config:
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS_DIR))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{database}")
+    return config
+
+
+def _seed_0008(database: Path) -> None:
+    """Populated 0008 single + collection parent with linked child/Library/Activity rows."""
+    upgrade(database, "0008")
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO download_jobs (id, owner_id, analysis_id, source_url, title,
+                variant_id, destination, conflict_policy, keep_app_copy, status,
+                progress_percent, downloaded_bytes, total_bytes, speed_bytes_per_second,
+                eta_seconds, staging_path, final_path, error_code, error_message,
+                error_detail, created_at, updated_at, started_at, completed_at,
+                job_type, total_items, completed_items, failed_items, collection_mode,
+                collection_profile_json, collection_cancel_requested_at, output_profile)
+            VALUES ('parent', 'owner', 'analysis', 'url', 'title', '', 'plex_videos',
+                'skip', 1, 'failed', 50, NULL, NULL, NULL, NULL, NULL, NULL,
+                'partial', 'Partial', NULL, '2026-01-01', '2026-01-02', '2026-01-01',
+                '2026-01-02', 'collection', 2, 1, 1, 'video', '{"max_height": 720}',
+                NULL, 'mp4'),
+                ('single', 'owner', 'analysis', 'url', 'single', 'audio-opus', 'plex_music',
+                'keep_both', 1, 'completed', 100, 10, 10, NULL, NULL, NULL, 'One.opus',
+                NULL, NULL, NULL, '2026-01-01', '2026-01-02', '2026-01-01', '2026-01-02',
+                'single', 1, 0, 0, NULL, NULL, NULL, NULL)
+        """))
+        connection.execute(text("""
+            INSERT INTO job_items (id, job_id, item_id, source_order, source_url, status,
+                progress_percent, final_path, error_code, created_at, updated_at)
+            VALUES ('done', 'parent', 'item1', 1, 'url1', 'completed', 100,
+                    '01 - One.mp4', NULL, '2026-01-01', '2026-01-01'),
+                ('failed', 'parent', 'item2', 2, 'url2', 'failed', 0, NULL,
+                    'network_error', '2026-01-01', '2026-01-01')
+        """))
+        connection.execute(text("""
+            INSERT INTO library_items
+                (id, job_id, owner_id, source_url, title, media_type, format, created_at)
+            VALUES ('done', 'parent', 'owner', 'url1', 'One', 'video', 'mp4', '2026-01-01'),
+                ('single', 'single', 'owner', 'url', 'single', 'audio', 'opus', '2026-01-01')
+        """))
+        connection.execute(text("""
+            INSERT INTO media_files (library_item_id, storage_type, path, size_bytes, created_at)
+            VALUES ('done', 'plex_videos', '01 - One.mp4', 10, '2026-01-01'),
+                ('single', 'plex_music', 'One.opus', 10, '2026-01-01')
+        """))
+        connection.execute(text("""
+            INSERT INTO activity_events (job_id, level, event_type, message, created_at)
+            VALUES ('parent', 'warning', 'job', 'Partial', '2026-01-01'),
+                ('single', 'info', 'job', 'Completed', '2026-01-02')
+        """))
+    engine.dispose()
+
+
+def test_0009_adds_library_copy_requested_preserving_rows_and_downgrades(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "library-copy-legacy.sqlite"
+    _seed_0008(database)
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.connect() as connection:
+        before = _snapshot(connection)
+    schema_0008 = _schema(database)
+
+    upgrade(database, "0009")
+    clean = tmp_path / "clean-0009.sqlite"
+    upgrade(clean, "0009")
+    assert _schema(database) == _schema(clean)
+    with engine.connect() as connection:
+        after = _snapshot(connection)
+        for row in after["download_jobs"]:
+            assert row.pop("library_copy_requested") == 0
+        assert after == before
+        column = next(c for c in inspect(connection).get_columns("download_jobs")
+                      if c["name"] == "library_copy_requested")
+        assert column["nullable"] is False and column["default"] == "0"
+        assert str(column["type"]) == "BOOLEAN"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0009"
+    # Raw INSERT that omits the column (old writer shape) gets the server default.
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO download_jobs (id, owner_id, analysis_id, source_url, title,
+                variant_id, destination, conflict_policy, keep_app_copy, status,
+                progress_percent, created_at, updated_at)
+            VALUES ('raw', 'owner', 'analysis', 'url', 'raw', 'native', 'app_library',
+                'keep_both', 0, 'queued', 0, '2026-01-03', '2026-01-03')
+        """))
+        assert connection.scalar(text(
+            "SELECT library_copy_requested FROM download_jobs WHERE id = 'raw'"
+        )) == 0
+    with Session(engine) as session:
+        assert {job.id: job.library_copy_requested for job in session.query(DownloadJob)} == {
+            "parent": False, "single": False, "raw": False,
+        }
+        template = session.get(DownloadJob, "raw")
+        assert template is not None
+        # ORM creation without the field gets the Python default False.
+        session.add(DownloadJob(
+            id="orm", owner_id="owner", analysis_id="analysis", source_url="url",
+            title="orm", variant_id="native", destination="app_library",
+            conflict_policy="keep_both", keep_app_copy=False, status="queued",
+            progress_percent=0.0, created_at=template.created_at,
+            updated_at=template.updated_at,
+        ))
+        parent = session.get(DownloadJob, "parent")
+        assert parent is not None
+        parent.library_copy_requested = True
+        session.commit()
+    engine.dispose()
+    # Fresh engine/ORM read: True persists; a Retry-like in-place reset of other
+    # columns does not overwrite it.
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as session:
+        session.execute(update(DownloadJob).where(DownloadJob.id == "parent").values(
+            status="queued", progress_percent=0.0, completed_items=0, failed_items=0,
+            error_code=None, error_message=None,
+        ))
+        session.commit()
+    with Session(engine) as session:
+        assert {job.id: job.library_copy_requested for job in session.query(DownloadJob)} == {
+            "parent": True, "single": False, "raw": False, "orm": False,
+        }
+    with engine.connect() as connection:
+        expected = _snapshot(connection)
+    for row in expected["download_jobs"]:
+        row.pop("library_copy_requested")
+    engine.dispose()
+
+    command.downgrade(_alembic_config(database), "0008")
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.connect() as connection:
+        downgraded = _snapshot(connection)
+        assert downgraded == expected
+        preexisting = {row["id"] for row in before["download_jobs"]}
+        for table in ("job_items", "library_items", "media_files", "activity_events"):
+            assert downgraded[table] == before[table]
+        assert [row for row in downgraded["download_jobs"]
+                if row["id"] in preexisting and row["id"] != "parent"] == [
+            row for row in before["download_jobs"] if row["id"] != "parent"
+        ]
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0008"
+    engine.dispose()
+    assert _schema(database) == schema_0008
+
+
+_INJECT = "inject_0009_failure"
+_BEGIN_0009 = "UPDATE download_jobs SET keep_app_copy = keep_app_copy WHERE 1 = 0"
+
+
+def _set_trigger(database: Path, *, enabled: bool) -> None:
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        if enabled:
+            # Fires on Alembic's version stamp, i.e. after the revision's ALTER
+            # ran but before the version update/commit completed.
+            connection.execute(text(f"""
+                CREATE TRIGGER {_INJECT} BEFORE UPDATE ON alembic_version
+                BEGIN SELECT RAISE(ABORT, 'injected 0009 failure'); END
+            """))
+        else:
+            connection.execute(text(f"DROP TRIGGER {_INJECT}"))
+    engine.dispose()
+
+
+def _state(database: Path) -> tuple[str | None, dict[str, Any], dict[str, list[dict[str, Any]]]]:
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.connect() as connection:
+        version = connection.scalar(text("SELECT version_num FROM alembic_version"))
+        rows = _snapshot(connection)
+    engine.dispose()
+    return version, _schema(database), rows
+
+
+def _run_failing(database: Path, *, target: str, up: bool) -> None:
+    statements: list[tuple[str, bool]] = []
+
+    def record(conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        in_transaction = bool(conn.connection.dbapi_connection.in_transaction)
+        statements.append((" ".join(statement.split()), in_transaction))
+
+    event.listen(Engine, "before_cursor_execute", record)
+    try:
+        with pytest.raises(exc.IntegrityError, match="injected 0009 failure"):
+            if up:
+                command.upgrade(_alembic_config(database), target)
+            else:
+                command.downgrade(_alembic_config(database), target)
+    finally:
+        event.remove(Engine, "before_cursor_execute", record)
+    executed = [sql for sql, _ in statements]
+    begin_index = executed.index(_BEGIN_0009)
+    alter_index = next(index for index, sql in enumerate(executed)
+                       if sql.startswith("ALTER TABLE download_jobs"))
+    stamp_index = next(index for index, sql in enumerate(executed)
+                       if sql.startswith("UPDATE alembic_version"))
+    assert begin_index < alter_index < stamp_index
+    # No table rebuild: the only DDL is one native ALTER on download_jobs.
+    assert not any(sql.startswith(("CREATE TABLE", "DROP TABLE")) for sql in executed)
+    # The zero-row UPDATE opened the real driver transaction before the ALTER.
+    assert statements[alter_index][1] and statements[stamp_index][1]
+
+
+def test_0009_version_stamp_failure_rolls_back_both_directions(tmp_path: Path) -> None:
+    database = tmp_path / "library-copy-failure.sqlite"
+    _seed_0008(database)
+
+    # Upgrade: ALTER ran, version stamp fails -> still 0008, no column, rows intact.
+    _set_trigger(database, enabled=True)
+    before_up = _state(database)
+    assert before_up[0] == "0008"
+    _run_failing(database, target="0009", up=True)
+    assert _state(database) == before_up
+    assert "library_copy_requested" not in {
+        c[0] for c in before_up[1]["download_jobs"]["columns"]
+    }
+    _set_trigger(database, enabled=False)
+
+    upgrade(database, "0009")
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE download_jobs SET library_copy_requested = 1 WHERE id = 'parent'"
+        ))
+    engine.dispose()
+
+    # Downgrade: DROP COLUMN ran, version stamp fails -> still 0009, column and
+    # the stored True preference intact, linked rows unchanged.
+    _set_trigger(database, enabled=True)
+    before_down = _state(database)
+    assert before_down[0] == "0009"
+    _run_failing(database, target="0008", up=False)
+    after_down = _state(database)
+    assert after_down == before_down
+    assert {row["id"]: row["library_copy_requested"]
+            for row in after_down[2]["download_jobs"]} == {"parent": 1, "single": 0}
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as session:
+        assert {job.id: job.library_copy_requested for job in session.query(DownloadJob)} == {
+            "parent": True, "single": False,
+        }
+    engine.dispose()
+    _set_trigger(database, enabled=False)
+
+    # Recovery: the real downgrade then succeeds and keeps every linked row.
+    command.downgrade(_alembic_config(database), "0008")
+    version, schema, rows = _state(database)
+    assert version == "0008" and schema == before_up[1]
+    for row in before_down[2]["download_jobs"]:
+        row.pop("library_copy_requested")
+    assert rows == before_down[2] == before_up[2]
 
 
 @pytest.mark.parametrize("table_name", ["download_jobs", "job_items"])

@@ -11,6 +11,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -68,6 +69,12 @@ class DownloadJob(Base):
     destination: Mapped[str] = mapped_column(String(32), nullable=False)
     conflict_policy: Mapped[str] = mapped_column(String(16), nullable=False)
     keep_app_copy: Mapped[bool] = mapped_column(nullable=False)
+    # Durable extra App Library copy request (§11; migration 0009). Schema-only:
+    # not yet written by any request path or read by any runner/DTO. Defaults
+    # apply only on INSERT; in-place updates must never reset it.
+    library_copy_requested: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=text("0")
+    )
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     progress_percent: Mapped[float] = mapped_column(Float, nullable=False)
     downloaded_bytes: Mapped[int | None] = mapped_column(BigInteger)
