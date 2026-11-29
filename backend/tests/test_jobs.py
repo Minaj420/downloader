@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.events import _replay_backlog
@@ -23,9 +24,16 @@ from app.integrations.ytdlp import YtDlpDownloader, YtDlpError, YtDlpFailureKind
 from app.models.jobs import ActivityEvent, DownloadJob
 from app.repositories import activity as activity_repo
 from app.repositories import jobs as job_repo
+from app.repositories import library as library_repo
 from app.services import queue_manager as queue_runtime
 from app.services.analysis_normalizer import normalize_formats
+from app.services.event_bus import EventBus
 from app.services.job_runner import _JobExecution
+from app.services.storage_service import (
+    LibraryCopyFailed,
+    LibraryCopyPlaced,
+    StorageService,
+)
 from tests.conftest import FakeAnalyzer, build_application
 from tests.fake_binaries import (
     fake_ffmpeg_fail,
@@ -1818,6 +1826,493 @@ class TestPlexDestination:
         assert final["destination"] == "plex_music"
         assert sorted(os.listdir(extra["plex_music_dir"])) == ["Test Video.mp4"]
         assert _media_file_rows(settings) == [("plex_music", "Test Video.mp4")]
+
+
+_COPY_WARNING = (
+    "The extra App Library copy could not be saved — the Plex file was kept."
+)
+_COPY_JOB_ID = "c" * 32
+_PLEX_NAME = "Test Video.mp4"
+_COPY_PATH = "audio/Test Video.mp4"
+
+
+def _insert_queued_single_job(
+    settings: Settings, analysis_id: str, *, library_copy_requested: bool
+) -> None:
+    """Persist a queued single Plex Music job; no API sets the opt-in yet."""
+
+    async def _insert() -> None:
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{settings.state_dir / 'downloader.db'}"
+        )
+        factory = async_sessionmaker(engine)
+        now = datetime.now(UTC)
+        async with factory() as session:
+            session.add(DownloadJob(
+                id=_COPY_JOB_ID,
+                owner_id="local",
+                analysis_id=analysis_id,
+                source_url=YOUTUBE_URL,
+                title="Test Video",
+                variant_id=AUDIO_VARIANT,
+                destination="plex_music",
+                conflict_policy="skip",
+                keep_app_copy=False,
+                library_copy_requested=library_copy_requested,
+                status="queued",
+                progress_percent=0.0,
+                created_at=now,
+                updated_at=now,
+            ))
+            await session.commit()
+        await engine.dispose()
+
+    asyncio.run(_insert())
+
+
+def _catalog_rows(settings: Settings) -> tuple[list[tuple], list[tuple]]:
+    with sqlite3.connect(settings.state_dir / "downloader.db") as connection:
+        items = connection.execute("SELECT id, job_id FROM library_items").fetchall()
+        files = connection.execute(
+            "SELECT library_item_id, storage_type, path, size_bytes "
+            "FROM media_files ORDER BY id"
+        ).fetchall()
+    return items, files
+
+
+class TestSingleLibraryCopy:
+    """M7-LibraryCopySingle: persisted opt-in extra App Library copy (§11, §35)."""
+
+    def _run(
+        self,
+        app_factory: Any,
+        settings: Settings,
+        extra: dict[str, Any],
+        *,
+        library_copy_requested: bool,
+        during: Callable[[TestClient], None] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        binaries = app_factory.binaries
+        missing_ffmpeg = str(binaries / "ffmpeg-missing")
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=missing_ffmpeg, extra=extra
+        ) as client:
+            analysis = create_analysis(client)
+        _insert_queued_single_job(
+            settings, analysis["analysis_id"],
+            library_copy_requested=library_copy_requested,
+        )
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=missing_ffmpeg, extra=extra
+        ) as client:
+            if during is not None:
+                during(client)
+            final = wait_for_job(
+                client, _COPY_JOB_ID, statuses={"completed", "failed", "cancelled"}
+            )
+            assert client.portal is not None
+            client.portal.call(client.app.state.queue_manager.wait_for_attempt, _COPY_JOB_ID)
+            library = client.get("/api/v1/library").json()
+        return final, library
+
+    @staticmethod
+    def _record_place_final(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+        calls: list[dict[str, Any]] = []
+        real_place = StorageService.place_final
+
+        async def recording_place(self: StorageService, source: Path, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            return await real_place(self, source, **kwargs)
+
+        monkeypatch.setattr(StorageService, "place_final", recording_place)
+        return calls
+
+    def test_default_off_keeps_plex_only_and_legacy_call_shape(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        calls = self._record_place_final(monkeypatch)
+        extra = _plex_overrides(tmp_path)
+        final, library = self._run(
+            app_factory, settings, extra, library_copy_requested=False
+        )
+
+        assert final["status"] == "completed", final
+        assert final["final_path"] == _PLEX_NAME
+        [call] = calls
+        assert "library_copy" not in call
+        assert call["destination"] == "plex_music"
+        assert sorted(os.listdir(extra["plex_music_dir"])) == [_PLEX_NAME]
+        assert not list((settings.library_dir / "audio").iterdir())
+        assert _media_file_rows(settings) == [("plex_music", _PLEX_NAME)]
+        assert len(library["items"]) == 1
+        assert _COPY_WARNING not in _activity_messages(settings, _COPY_JOB_ID)
+
+    def test_opt_in_stages_two_files_for_one_library_item(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        calls = self._record_place_final(monkeypatch)
+        extra = _plex_overrides(tmp_path)
+        final, library = self._run(
+            app_factory, settings, extra, library_copy_requested=True
+        )
+
+        assert final["status"] == "completed", final
+        # The job's primary result stays the Plex file.
+        assert final["final_path"] == _PLEX_NAME
+        [call] = calls
+        assert call["library_copy"] is True
+        plex_file = extra["plex_music_dir"] / _PLEX_NAME
+        copy_file = settings.library_dir / _COPY_PATH
+        assert plex_file.read_text() == "fake media"
+        assert copy_file.read_text() == "fake media"
+        plex_stat, copy_stat = plex_file.stat(), copy_file.stat()
+        # An actual additional physical copy: its own inode.
+        assert (plex_stat.st_dev, plex_stat.st_ino) != (copy_stat.st_dev, copy_stat.st_ino)
+
+        items, files = _catalog_rows(settings)
+        [(item_id, job_id)] = items
+        assert job_id == _COPY_JOB_ID
+        assert files == [
+            (item_id, "plex_music", _PLEX_NAME, plex_stat.st_size),
+            (item_id, "app_library", _COPY_PATH, copy_stat.st_size),
+        ]
+        [item] = library["items"]
+        assert item["id"] == item_id
+        assert [(copy["storage_type"], copy["path"]) for copy in item["media_files"]] == [
+            ("plex_music", _PLEX_NAME), ("app_library", _COPY_PATH),
+        ]
+        assert _COPY_WARNING not in _activity_messages(settings, _COPY_JOB_ID)
+        assert not (settings.staging_dir / _COPY_JOB_ID).exists()
+
+    def test_copy_write_failure_warns_and_keeps_plex_primary(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def failed_copy(self: StorageService, *args: Any) -> LibraryCopyFailed:
+            return StorageService._library_copy_failed("write_failed")
+
+        monkeypatch.setattr(StorageService, "_copy_to_library", failed_copy)
+        extra = _plex_overrides(tmp_path)
+        final, library = self._run(
+            app_factory, settings, extra, library_copy_requested=True
+        )
+
+        assert final["status"] == "completed", final
+        assert final["final_path"] == _PLEX_NAME
+        assert (extra["plex_music_dir"] / _PLEX_NAME).read_text() == "fake media"
+        assert not list((settings.library_dir / "audio").iterdir())
+        assert _media_file_rows(settings) == [("plex_music", _PLEX_NAME)]
+        [item] = library["items"]
+        assert [copy["storage_type"] for copy in item["media_files"]] == ["plex_music"]
+        messages = _activity_messages(settings, _COPY_JOB_ID)
+        assert messages.count(_COPY_WARNING) == 1
+        assert all(str(tmp_path) not in message for message in messages)
+        assert all("write_failed" not in message for message in messages)
+
+    @staticmethod
+    def _fail_copy_write(monkeypatch: pytest.MonkeyPatch) -> None:
+        def failed_copy(self: StorageService, *args: Any) -> LibraryCopyFailed:
+            return StorageService._library_copy_failed("write_failed")
+
+        monkeypatch.setattr(StorageService, "_copy_to_library", failed_copy)
+
+    @staticmethod
+    def _record_published(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+        published: list[dict[str, Any]] = []
+        real_publish = EventBus.publish
+
+        def recording_publish(self: EventBus, event: dict[str, Any]) -> None:
+            published.append(event)
+            real_publish(self, event)
+
+        monkeypatch.setattr(EventBus, "publish", recording_publish)
+        return published
+
+    @staticmethod
+    def _is_copy_warning(event: dict[str, Any]) -> bool:
+        data = event.get("data", {})
+        return (
+            event.get("event") == "activity.created"
+            and data.get("job_id") == _COPY_JOB_ID
+            and data.get("message") == _COPY_WARNING
+        )
+
+    def test_completion_commit_failure_after_staged_warning_leaves_nothing(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._fail_copy_write(monkeypatch)
+        published = self._record_published(monkeypatch)
+        real_add_activity = activity_repo.add_activity_event
+        staged: list[int] = []
+
+        async def add_then_break_commit(session: Any, **kwargs: Any) -> ActivityEvent:
+            event = await real_add_activity(session, **kwargs)
+            if kwargs.get("message") == _COPY_WARNING:
+                staged.append(event.id)
+
+                async def failing_commit() -> None:
+                    raise OperationalError("COMMIT", {}, Exception("disk I/O error"))
+
+                # Only this completion session's commit fails, after the
+                # warning row (and the completion and catalog rows) are staged.
+                session.commit = failing_commit
+            return event
+
+        monkeypatch.setattr(activity_repo, "add_activity_event", add_then_break_commit)
+        extra = _plex_overrides(tmp_path)
+        final, library = self._run(
+            app_factory, settings, extra, library_copy_requested=True
+        )
+
+        assert len(staged) == 1
+        assert final["status"] == "failed", final
+        assert final["error"]["code"] == "internal_error"
+        assert final["final_path"] is None
+        # Independent connection: no durable completion, catalog or warning.
+        [(job_id, status, error_code, final_path)] = _job_rows(settings)
+        assert (job_id, status, error_code, final_path) == (
+            _COPY_JOB_ID, "failed", "internal_error", None,
+        )
+        assert _catalog_rows(settings) == ([], [])
+        assert library["items"] == []
+        messages = _activity_messages(settings, _COPY_JOB_ID)
+        assert _COPY_WARNING not in messages
+        assert any(message.startswith("Failed:") for message in messages)
+        # No live warning and no live completion for the rolled back attempt.
+        assert not [event for event in published if self._is_copy_warning(event)]
+        assert not [
+            event for event in published
+            if event.get("event") == "job.completed"
+            and event["data"].get("id") == _COPY_JOB_ID
+        ]
+        # The Plex file stays on disk.
+        assert (extra["plex_music_dir"] / _PLEX_NAME).exists()
+
+    def test_live_warning_is_published_after_completion_commit(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._fail_copy_write(monkeypatch)
+        database = settings.state_dir / "downloader.db"
+        observed: list[dict[str, Any]] = []
+        published: list[dict[str, Any]] = []
+        real_publish = EventBus.publish
+
+        def observing_publish(self: EventBus, event: dict[str, Any]) -> None:
+            published.append(event)
+            if TestSingleLibraryCopy._is_copy_warning(event):
+                # Independent connection at the moment of live publication.
+                with sqlite3.connect(database) as connection:
+                    job = connection.execute(
+                        "SELECT status, final_path FROM download_jobs WHERE id = ?",
+                        (_COPY_JOB_ID,),
+                    ).fetchone()
+                    warning = connection.execute(
+                        "SELECT job_id, level, message FROM activity_events WHERE id = ?",
+                        (event["id"],),
+                    ).fetchone()
+                    files = connection.execute(
+                        "SELECT storage_type, path FROM media_files ORDER BY id"
+                    ).fetchall()
+                    items = connection.execute(
+                        "SELECT COUNT(*) FROM library_items"
+                    ).fetchone()[0]
+                observed.append(
+                    {"job": job, "warning": warning, "files": files, "items": items}
+                )
+            real_publish(self, event)
+
+        monkeypatch.setattr(EventBus, "publish", observing_publish)
+        extra = _plex_overrides(tmp_path)
+        final, _library = self._run(
+            app_factory, settings, extra, library_copy_requested=True
+        )
+
+        assert final["status"] == "completed", final
+        [snapshot] = observed
+        assert snapshot["job"] == ("completed", _PLEX_NAME)
+        assert snapshot["warning"] == (_COPY_JOB_ID, "warning", _COPY_WARNING)
+        assert snapshot["files"] == [("plex_music", _PLEX_NAME)]
+        assert snapshot["items"] == 1
+        [warning_event] = [event for event in published if self._is_copy_warning(event)]
+        assert warning_event["data"]["level"] == "warning"
+        assert warning_event["id"] == warning_event["data"]["id"]
+        assert str(tmp_path) not in json.dumps(warning_event)
+
+    def test_copy_reverification_failure_warns_and_keeps_plex_primary(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        real_copy = StorageService._copy_to_library
+
+        def vanishing_copy(self: StorageService, *args: Any) -> Any:
+            outcome = real_copy(self, *args)
+            assert isinstance(outcome, LibraryCopyPlaced)
+            # The copy disappears before the catalog re-verification.
+            outcome.placement.final_path.unlink()
+            return outcome
+
+        monkeypatch.setattr(StorageService, "_copy_to_library", vanishing_copy)
+        extra = _plex_overrides(tmp_path)
+        final, library = self._run(
+            app_factory, settings, extra, library_copy_requested=True
+        )
+
+        assert final["status"] == "completed", final
+        assert final["final_path"] == _PLEX_NAME
+        assert (extra["plex_music_dir"] / _PLEX_NAME).read_text() == "fake media"
+        assert _media_file_rows(settings) == [("plex_music", _PLEX_NAME)]
+        assert len(library["items"]) == 1
+        messages = _activity_messages(settings, _COPY_JOB_ID)
+        assert messages.count(_COPY_WARNING) == 1
+        assert all(str(tmp_path) not in message for message in messages)
+
+    def test_primary_reverification_failure_is_not_optional_success(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        extra = _plex_overrides(tmp_path)
+        real_copy = StorageService._copy_to_library
+
+        def primary_vanishes(self: StorageService, *args: Any) -> Any:
+            outcome = real_copy(self, *args)
+            (extra["plex_music_dir"] / _PLEX_NAME).unlink()
+            return outcome
+
+        monkeypatch.setattr(StorageService, "_copy_to_library", primary_vanishes)
+        final, library = self._run(
+            app_factory, settings, extra, library_copy_requested=True
+        )
+
+        assert final["status"] == "failed", final
+        assert final["error"]["code"] == "internal_error"
+        assert final["final_path"] is None
+        assert _catalog_rows(settings) == ([], [])
+        assert library["items"] == []
+        assert _COPY_WARNING not in _activity_messages(settings, _COPY_JOB_ID)
+        # Published files are never auto-deleted by a rolled back completion.
+        assert (settings.library_dir / _COPY_PATH).exists()
+
+    def test_copy_row_database_error_rolls_back_whole_completion(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        real_add = library_repo.add_media_file
+
+        async def failing_copy_insert(session: Any, record: Any) -> None:
+            if record.storage_type == "app_library":
+                raise OperationalError("INSERT", {}, Exception("disk I/O error"))
+            await real_add(session, record)
+
+        monkeypatch.setattr(library_repo, "add_media_file", failing_copy_insert)
+        extra = _plex_overrides(tmp_path)
+        final, library = self._run(
+            app_factory, settings, extra, library_copy_requested=True
+        )
+
+        assert final["status"] == "failed", final
+        assert final["error"]["code"] == "internal_error"
+        assert final["final_path"] is None
+        assert _catalog_rows(settings) == ([], [])
+        assert library["items"] == []
+        assert _COPY_WARNING not in _activity_messages(settings, _COPY_JOB_ID)
+        assert (extra["plex_music_dir"] / _PLEX_NAME).exists()
+
+    def test_cancel_before_plex_publication_cancels_without_copy(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        reached, allow = threading.Event(), threading.Event()
+        copy_calls: list[None] = []
+        real_publish = StorageService._publish_pinned
+        real_copy = StorageService._copy_to_library
+
+        def gated_publish(self: StorageService, *args: Any, **kwargs: Any) -> Any:
+            reached.set()
+            assert allow.wait(timeout=5)
+            return real_publish(self, *args, **kwargs)
+
+        def counted_copy(self: StorageService, *args: Any) -> Any:
+            copy_calls.append(None)
+            return real_copy(self, *args)
+
+        monkeypatch.setattr(StorageService, "_publish_pinned", gated_publish)
+        monkeypatch.setattr(StorageService, "_copy_to_library", counted_copy)
+
+        def cancel_before_publish(client: TestClient) -> None:
+            try:
+                assert reached.wait(timeout=5)
+                response = client.post(f"/api/v1/jobs/{_COPY_JOB_ID}/cancel")
+                assert response.status_code == 200
+            finally:
+                allow.set()
+
+        extra = _plex_overrides(tmp_path)
+        final, library = self._run(
+            app_factory, settings, extra, library_copy_requested=True,
+            during=cancel_before_publish,
+        )
+
+        assert final["status"] == "cancelled", final
+        assert final["error"]["code"] == "cancelled"
+        assert copy_calls == []
+        assert os.listdir(extra["plex_music_dir"]) == []
+        assert not list((settings.library_dir / "audio").iterdir())
+        assert _catalog_rows(settings) == ([], [])
+        assert library["items"] == []
+        messages = _activity_messages(settings, _COPY_JOB_ID)
+        assert "Cancelled" in messages
+        assert _COPY_WARNING not in messages
+        # Cancelled staging is retained for Retry (§17 Q2).
+        assert (settings.staging_dir / _COPY_JOB_ID).exists()
+
+    def test_cancel_after_plex_publication_completes_with_copy(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        extra = _plex_overrides(tmp_path)
+        reached, allow = threading.Event(), threading.Event()
+        real_copy = StorageService._copy_to_library
+
+        def gated_copy(self: StorageService, *args: Any) -> Any:
+            reached.set()
+            assert allow.wait(timeout=5)
+            return real_copy(self, *args)
+
+        monkeypatch.setattr(StorageService, "_copy_to_library", gated_copy)
+
+        def cancel_after_publish(client: TestClient) -> None:
+            try:
+                assert reached.wait(timeout=5)
+                # The Plex publication already won the cancel gate.
+                assert (extra["plex_music_dir"] / _PLEX_NAME).exists()
+                response = client.post(f"/api/v1/jobs/{_COPY_JOB_ID}/cancel")
+                assert response.status_code == 200
+                app: Any = client.app
+                assert app.state.queue_manager.cancel_event_for(_COPY_JOB_ID).is_set()
+            finally:
+                allow.set()
+
+        final, library = self._run(
+            app_factory, settings, extra, library_copy_requested=True,
+            during=cancel_after_publish,
+        )
+
+        assert final["status"] == "completed", final
+        assert final["final_path"] == _PLEX_NAME
+        assert (settings.library_dir / _COPY_PATH).read_text() == "fake media"
+        items, files = _catalog_rows(settings)
+        [(item_id, _job_id)] = items
+        assert [(row[0], row[1], row[2]) for row in files] == [
+            (item_id, "plex_music", _PLEX_NAME), (item_id, "app_library", _COPY_PATH),
+        ]
+        assert len(library["items"]) == 1
+        messages = _activity_messages(settings, _COPY_JOB_ID)
+        assert "Cancelled" not in messages
+        assert _COPY_WARNING not in messages
 
 
 class TestJobErrorRetryabilityTaxonomy:

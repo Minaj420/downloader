@@ -65,10 +65,16 @@ from app.services.conversion_plan import (
 )
 from app.services.event_bus import EventBus
 from app.services.job_mapping import job_to_dto
-from app.services.library_service import stage_media_catalog_reference
+from app.services.library_service import (
+    LibraryCopyCatalogInput,
+    LibraryCopyCatalogOutcome,
+    stage_media_catalog_reference,
+)
 from app.services.prepared_media import OriginalRemux, measure_final_dimensions, prepare_media
 from app.services.storage_service import (
     DestinationUnavailableError,
+    LibraryCopyFailed,
+    LibraryCopyPlaced,
     MediaFileMissingError,
     MediaFileNotRegularError,
     MediaFileTargetChangedError,
@@ -116,6 +122,12 @@ _REMUX_FALLBACK_SAVED = (
 # Fixed text only: never the tag error detail, paths or tag values (§14).
 _TAG_FALLBACK_SAVED = (
     "Music tags could not be written — saved the file without the new tags."
+)
+
+# Fixed text only: never the storage reason token, paths or names (§11). The
+# Plex file and its Library item are kept; no App Library copy is recorded.
+_LIBRARY_COPY_FAILED = (
+    "The extra App Library copy could not be saved — the Plex file was kept."
 )
 
 # Fixed Activity per destination (PRODUCT_SPEC §11 names).
@@ -484,6 +496,14 @@ class _JobExecution:
                 )
                 tag_fallback = True
 
+        # Persisted opt-in (PRODUCT_SPEC §11): only a stored ``True`` asks the
+        # storage boundary for the extra App Library copy; otherwise the
+        # legacy call shape is kept unchanged. Storage attempts the copy only
+        # after a successful Plex publication and never consults cancellation
+        # for it, so a cancel that lost the publish gate still completes here.
+        copy_option: dict[str, Any] = (
+            {"library_copy": True} if record.library_copy_requested is True else {}
+        )
         try:
             await self._check_cancelled()
             await self._set_status(JobStatus.FINALIZING, "Finalizing")
@@ -501,6 +521,7 @@ class _JobExecution:
                 source_identity=None if selection is None else selection.identity,
                 # Persisted job destination; no fallback to another root.
                 destination=record.destination,
+                **copy_option,
             )
         finally:
             if selection is not None:
@@ -612,10 +633,36 @@ class _JobExecution:
         same transaction, after the catalog re-verification succeeded; it is
         published only once the completion has committed. ``tag_fallback``
         adds the fixed text-tag warning the same way.
+
+        An opt-in extra App Library copy (``placement.library_copy``,
+        PRODUCT_SPEC.md §11, ARCHITECTURE.md §35) is staged as a second
+        ``media_files`` row of the *same* item from the storage boundary's
+        own ``LibraryCopyPlaced`` identity, path and size. A failed copy
+        write or a failed copy re-verification stages no copy row and adds
+        one fixed, path-free warning in this transaction (published after
+        commit); the primary Plex row and completion are kept. Primary
+        verification and database failures still roll everything back.
         """
         item, media_file = build_app_library_catalog(
             record, normalized, selected, placement, plan, dimensions
         )
+        copy_input: LibraryCopyCatalogInput | None = None
+        copy_failed = False
+        outcome = placement.library_copy
+        if isinstance(outcome, LibraryCopyPlaced):
+            copy_placement = outcome.placement
+            copy_input = LibraryCopyCatalogInput(
+                MediaFile(
+                    library_item_id=item.id,
+                    storage_type=copy_placement.storage_type,
+                    path=copy_placement.relative_path,
+                    size_bytes=copy_placement.size_bytes,
+                    created_at=media_file.created_at,
+                ),
+                copy_placement.identity,
+            )
+        elif isinstance(outcome, LibraryCopyFailed):
+            copy_failed = True
         async with self._deps.session_factory() as session:
             won = await job_repo.stage_job_update_if_status(
                 session,
@@ -631,12 +678,13 @@ class _JobExecution:
             if not won:
                 return
             try:
-                await stage_media_catalog_reference(
+                copy_outcome = await stage_media_catalog_reference(
                     session,
                     self._deps.storage,
                     item,
                     media_file,
                     placement_identity=placement.identity,
+                    library_copy=copy_input,
                 )
             except (
                 StorageTargetError,
@@ -658,10 +706,19 @@ class _JobExecution:
                         f"before catalog commit: {exc!r}"
                     ),
                 ) from exc
+            if copy_input is not None and copy_outcome is not LibraryCopyCatalogOutcome.STAGED:
+                # Only the copy's own re-verification failed; its row was not
+                # staged, so the missing copy is never represented as present.
+                logger.warning(
+                    "extra App Library copy failed re-verification: job_id=%s outcome=%s",
+                    self._job_id, copy_outcome.value,
+                )
+                copy_failed = True
             warnings: list[ActivityEvent] = []
             for enabled, message in (
                 (remux_fallback, _REMUX_FALLBACK_SAVED),
                 (tag_fallback, _TAG_FALLBACK_SAVED),
+                (copy_failed, _LIBRARY_COPY_FAILED),
             ):
                 if enabled:
                     warnings.append(await activity.add_activity_event(
