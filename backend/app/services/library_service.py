@@ -161,6 +161,36 @@ def _validate_library_copy(
         raise ValueError("library copy must be a distinct physical file")
 
 
+async def _drained_verify(
+    storage: StorageService, storage_type: str, path: str, identity: tuple[int, int],
+) -> None:
+    """Run one storage verification; never abandon its started worker.
+
+    External cancellation waits only for this verification worker's own
+    completion (bounded by the worker, never by the surrounding transaction),
+    then is re-raised so the caller rolls the transaction back; the worker's
+    outcome is then discarded. Otherwise its result/exception is returned.
+    """
+    worker = asyncio.create_task(asyncio.to_thread(
+        storage.verify_media_file, storage_type, path, identity,
+    ))
+    cancelled = False
+    while not worker.done():
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            if worker.cancelled():
+                raise
+            cancelled = True
+        except BaseException:
+            break  # The worker's own outcome; retrieved below.
+    if cancelled:
+        if not worker.cancelled():
+            worker.exception()  # Retrieved; cancellation wins.
+        raise asyncio.CancelledError
+    worker.result()
+
+
 async def _verify_library_copy(
     storage: StorageService, library_copy: LibraryCopyCatalogInput
 ) -> LibraryCopyCatalogOutcome | None:
@@ -168,15 +198,13 @@ async def _verify_library_copy(
 
     Only the storage boundary's expected typed failures and ``OSError``
     are contained; the messages (which can carry paths) are dropped.
-    Cancellation, SQLAlchemy and programming errors propagate.
+    Cancellation, SQLAlchemy and programming errors propagate. External
+    cancellation drains the started worker first (``_drained_verify``).
     """
     copy = library_copy.media_file
     try:
-        await asyncio.to_thread(
-            storage.verify_media_file,
-            copy.storage_type,
-            copy.path,
-            library_copy.placement_identity,
+        await _drained_verify(
+            storage, copy.storage_type, copy.path, library_copy.placement_identity,
         )
     except MediaFileMissingError:
         return LibraryCopyCatalogOutcome.MISSING
@@ -199,6 +227,7 @@ async def stage_media_catalog_reference(
     *,
     placement_identity: tuple[int, int],
     library_copy: LibraryCopyCatalogInput | None = None,
+    drain_primary_verification: bool = False,
 ) -> LibraryCopyCatalogOutcome:
     """Stage a finalized copy's catalog rows under the safe write protocol.
 
@@ -230,17 +259,27 @@ async def stage_media_catalog_reference(
     and returns a path-free outcome so the primary stays committable.
     Database errors of the copy insert propagate (the caller rolls the
     whole transaction back). Returns ``NOT_REQUESTED`` without a copy.
+
+    ``drain_primary_verification`` (default off; only the proven opted-in
+    collection Plex completion sets it) makes external cancellation wait for
+    the started primary verification worker before propagating, exactly like
+    the optional copy. The default single/legacy behaviour is unchanged.
     """
     if library_copy is not None:
         _validate_library_copy(item, media_file, placement_identity, library_copy)
     await library_repo.add_library_item(session, item)
     await library_repo.add_media_file(session, media_file)
-    await asyncio.to_thread(
-        storage.verify_media_file,
-        media_file.storage_type,
-        media_file.path,
-        placement_identity,
-    )
+    if drain_primary_verification:
+        await _drained_verify(
+            storage, media_file.storage_type, media_file.path, placement_identity,
+        )
+    else:
+        await asyncio.to_thread(
+            storage.verify_media_file,
+            media_file.storage_type,
+            media_file.path,
+            placement_identity,
+        )
     if library_copy is None:
         return LibraryCopyCatalogOutcome.NOT_REQUESTED
     failure = await _verify_library_copy(storage, library_copy)

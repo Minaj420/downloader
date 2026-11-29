@@ -8,7 +8,7 @@ concurrency and runs them. Restart recovery marks previously active jobs as
 
 import asyncio
 import threading
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from typing import Any
 from weakref import WeakValueDictionary
@@ -271,6 +271,48 @@ class QueueManager:
             self.cancel_event_for(job_id).set()
         # The owned child runner reacts to the event and owns process reap,
         # spawn races and helper drain; never release/reset its slot here.
+
+    async def commit_collection_cancel_under_gate[T](
+        self, job_id: str, commit: Callable[[], Coroutine[Any, Any, T]],
+    ) -> T:
+        """Opt-in Plex collection Cancel only (PRODUCT_SPEC §11 M7-LibraryCopyPolicy).
+
+        Serializes the durable marker commit AND the in-memory signal with the
+        attempt's Plex publication gate: a publication either returned before
+        the marker existed, or observes the signal and publishes nothing. The
+        shared gate is created here when the attempt is not registered yet, so
+        a later claim reuses it. The gate is acquired in a worker (never
+        blocking the loop or waiting for SQL while the runner holds it); the
+        caller's ``commit`` runs while it is held and signals only after it
+        returned. Its exception means no signal. Caller cancellation during
+        acquisition or commit never abandons the gate or the transaction.
+        Legacy collections keep ``request_collection_cancel`` unchanged.
+        """
+        gate = self._cancel_gates.setdefault(job_id, threading.Lock())
+        waiter = asyncio.create_task(asyncio.to_thread(gate.acquire))
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(waiter)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+        try:
+            operation = asyncio.create_task(commit())
+            while True:
+                try:
+                    result = await asyncio.shield(operation)
+                    break
+                except asyncio.CancelledError:
+                    if operation.cancelled():
+                        raise
+                    cancelled = True
+            self.cancel_event_for(job_id).set()
+        finally:
+            gate.release()
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
 
     async def _loop(self) -> None:
         while not self._stop_event.is_set():

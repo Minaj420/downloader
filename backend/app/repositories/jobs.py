@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.jobs import (
     ACTIVE_JOB_STATUSES,
+    PLEX_DESTINATION_MEDIA_KINDS,
     SINGLE_RETRYABLE_ANY_CODE_STATUSES,
     TERMINAL_JOB_STATUSES,
     JobErrorCode,
@@ -192,6 +193,45 @@ async def _stage_collection_child_cas(
             JobItem.id == child_id, JobItem.job_id == job_id,
             JobItem.status == expected_status,
             JobItem.status.in_(["queued", *[s.value for s in ACTIVE_JOB_STATUSES]]),
+            JobItem.job_id.in_(eligible_parent),
+        ).values(**values, updated_at=_now()).execution_options(autoflush=False)
+    )
+    return cast(CursorResult[Any], result).rowcount == 1
+
+
+async def _stage_collection_published_completion_cas(
+    session: AsyncSession, job_id: str, owner_id: str, child_id: str,
+    published_destination: str, values: dict[str, Any],
+) -> bool:
+    """finalizing -> completed only, after THIS attempt's proven Plex publication.
+
+    Private primitive for ``stage_child_completion``; the caller supplies the
+    storage-returned primary placement root as ``published_destination``,
+    which must be the parent's durable destination. The request marker is
+    bypassed only when that parent also durably opted in to the extra copy
+    (PRODUCT_SPEC §11 M7-LibraryCopyPolicy); opt-in alone is never proof.
+    Owner/kind/active-parent and child-status guards are unchanged; claims,
+    forward transitions, progress, failure and recovery keep their own CAS.
+    First statement acquires SQLite's write lock. No commit.
+    """
+    if published_destination not in PLEX_DESTINATION_MEDIA_KINDS:
+        raise ValueError("Published completion requires a Plex primary placement")
+    if values.get("status") != "completed":
+        raise ValueError("Published completion only writes completed")
+    eligible_parent = select(DownloadJob.id).where(
+        DownloadJob.id == job_id, DownloadJob.owner_id == owner_id,
+        DownloadJob.job_type == "collection",
+        DownloadJob.status.in_([status.value for status in ACTIVE_JOB_STATUSES]),
+        DownloadJob.destination == published_destination,
+        or_(
+            DownloadJob.collection_cancel_requested_at.is_(None),
+            DownloadJob.library_copy_requested.is_(True),
+        ),
+    )
+    result = await session.execute(
+        update(JobItem).where(
+            JobItem.id == child_id, JobItem.job_id == job_id,
+            JobItem.status == "finalizing",
             JobItem.job_id.in_(eligible_parent),
         ).values(**values, updated_at=_now()).execution_options(autoflush=False)
     )

@@ -14,11 +14,12 @@ from app.domain.actors import Actor
 from app.domain.jobs import JobError
 from app.models.jobs import DownloadJob
 from app.repositories import jobs
+from app.services import collection_child_runner as child_runner
 from app.services import job_service as service_module
 from app.services import queue_manager as queue_module
 from app.services.collection_parent_runner import run_collection_parent
 from tests.test_collection_cancel import checkpoint, runtime
-from tests.test_collection_child_runner import Harness
+from tests.test_collection_child_runner import Harness, _plex_harness, signal_probe
 from tests.test_collection_parent_runner import seed as seed_parent
 from tests.test_collection_persistence import snapshot
 from tests.test_collection_recovery import _updates_column, seed
@@ -707,3 +708,171 @@ async def test_stop_never_repairs_unsupported_or_changes_committed_terminals(
         assert not bus.events
     finally:
         await engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_stop_interrupts_published_opt_in_item_even_after_suppressed_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool,
+) -> None:
+    h, music, _ = _plex_harness(tmp_path)
+    service, manager, bus = runtime(h.sessions)
+    manager._processes = h.processes
+    manager._cancel_events["parent"] = h.adapters.cancel
+    manager._cancel_gates["parent"] = h.gate
+    manager._started = True
+    signalled = signal_probe(monkeypatch)
+    entered, hold = asyncio.Event(), asyncio.Event()
+    reached: list[str] = []
+
+    async def staged(session: Any, *args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        try:
+            await hold.wait()
+        finally:
+            reached.append("interrupted")
+        return None
+
+    monkeypatch.setattr(child_runner, "stage_child_completion", staged)
+    owned = request = stop = None
+    try:
+        async with h.sessions() as session:
+            await jobs.stage_collection_job(session, parent(
+                collection_mode="audio", destination="plex_music", library_copy_requested=True,
+            ), [child(2, title="Track"), child(9)], owner_id="owner")
+            await session.commit()
+        async def attempt() -> None:
+            await run_collection_parent(
+                "parent", "owner", deps=h.deps, cancel_event=h.adapters.cancel,
+                processes=h.processes, cancel_gate=h.gate, bus=bus)
+
+        owned = asyncio.create_task(attempt())
+        manager._tasks["parent"] = owned
+        await asyncio.wait_for(entered.wait(), 5)  # Published; completion pending.
+        if cancel:
+            request = asyncio.create_task(service.cancel_job(Actor(id="owner"), "parent"))
+            await asyncio.wait_for(signalled.wait(), 5)
+            await checkpoint()
+            assert reached == [] and not owned.done()  # Cancel signal is suppressed.
+        stop = asyncio.create_task(manager.stop())
+        await asyncio.wait_for(stop, 5)
+        # Shutdown cancellation is never suppressed by the publication.
+        assert reached == ["interrupted"] and owned.done()
+        if request is not None:
+            assert (await asyncio.wait_for(request, 5)).status == "cancelled"
+        async with h.sessions() as session:
+            facts = await snapshot(session)
+        rows = {r["id"]: r for r in facts["job_items"]}
+        record = facts["download_jobs"][0]
+        if cancel:
+            assert (record["status"], record["error_code"]) == ("cancelled", "cancelled")
+            assert [rows[c]["status"] for c in ("child-2", "child-9")] == [
+                "cancelled", "cancelled"]
+        else:
+            assert (record["status"], record["error_code"]) == (
+                "failed", "interrupted_by_restart")
+            assert rows["child-2"]["error_code"] == "interrupted_by_restart"
+            assert rows["child-9"]["status"] == "queued"
+        assert facts["library_items"] == [] and facts["media_files"] == []
+        # Placed-but-uncompleted files (§51) are kept, never deleted or catalogued.
+        assert len(os.listdir(music)) == 1
+        assert len(list((h.storage.library_root / "audio").iterdir())) == 1
+        assert not manager._tasks and not manager._cancel_gates
+    finally:
+        hold.set()
+        await asyncio.gather(*(t for t in (owned, request, stop) if t is not None),
+                             return_exceptions=True)
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("held,copy_failed", [
+    ("plex_music", False),  # primary Plex verification, copy placed
+    ("plex_music", True),  # primary Plex verification, copy placement failed
+    ("app_library", False),  # optional App Library copy verification
+])
+async def test_stop_drains_held_catalog_verification_before_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str, copy_failed: bool,
+) -> None:
+    from app.services.storage_service import StorageService
+
+    h, music, _ = _plex_harness(tmp_path)
+    _, manager, bus = runtime(h.sessions)
+    manager._processes = h.processes
+    manager._cancel_events["parent"] = h.adapters.cancel
+    manager._cancel_gates["parent"] = h.gate
+    manager._started = True
+    signalled = signal_probe(monkeypatch)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    real_verify = h.storage.verify_media_file
+    verified: list[str] = []
+
+    def verify(storage_type: str, *args: Any) -> Any:
+        verified.append(storage_type)
+        if storage_type != held:
+            return real_verify(storage_type, *args)
+        entered.set()  # Inside the completion transaction, writer held.
+        try:
+            assert release.wait(5), "test did not release the verification"
+            return real_verify(storage_type, *args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(h.storage, "verify_media_file", verify)
+    if copy_failed:
+        monkeypatch.setattr(h.storage, "_copy_to_library", lambda *args: (
+            StorageService._library_copy_failed("write_failed")))
+    owned = stop = None
+    try:
+        async with h.sessions() as session:
+            await jobs.stage_collection_job(session, parent(
+                collection_mode="audio", destination="plex_music", library_copy_requested=True,
+            ), [child(2, title="Track"), child(9)], owner_id="owner")
+            await session.commit()
+
+        async def attempt() -> None:
+            await run_collection_parent(
+                "parent", "owner", deps=h.deps, cancel_event=h.adapters.cancel,
+                processes=h.processes, cancel_gate=h.gate, bus=bus)
+
+        owned = asyncio.create_task(attempt())
+        manager._tasks["parent"] = owned
+        assert await asyncio.to_thread(entered.wait, 5)
+        stop = asyncio.create_task(manager.stop())
+        # Shutdown cancellation reaches the published child (its gate signal
+        # returns in the step that interrupts the owned task).
+        await asyncio.wait_for(signalled.wait(), 5)
+        for _ in range(3):
+            stop.cancel()
+            await checkpoint()
+            # Only the verification worker is awaited; nothing settles meanwhile.
+            assert not stop.done() and not owned.done() and not finished.is_set()
+            assert owned.cancelling() == 1
+        assert not bus.events
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stop, 5)
+        assert finished.is_set() and owned.done()
+        # A held primary stops the transaction before any copy verification.
+        assert verified == (["plex_music"] if held == "plex_music"
+                            else ["plex_music", "app_library"])
+        async with h.sessions() as session:
+            facts = await snapshot(session)
+        rows = {r["id"]: r for r in facts["job_items"]}
+        record = facts["download_jobs"][0]
+        assert (record["status"], record["error_code"], record["completed_items"]) == (
+            "failed", "interrupted_by_restart", 0)
+        assert rows["child-2"]["error_code"] == "interrupted_by_restart"
+        assert rows["child-9"]["status"] == "queued"
+        # No committed completion, catalog row or copy warning.
+        assert facts["library_items"] == [] and facts["media_files"] == []
+        assert [e for e in facts["activity_events"] if e["level"] == "warning"] == []
+        assert [e["event"] for e in bus.events] == ["job.failed"]
+        assert len(os.listdir(music)) == 1  # Placed-but-uncompleted (§51), kept.
+        assert len(list((h.storage.library_root / "audio").iterdir())) == int(not copy_failed)
+        assert not manager._tasks and not manager._cancel_gates
+    finally:
+        release.set()
+        await asyncio.gather(*(t for t in (owned, stop) if t is not None),
+                             return_exceptions=True)
+        await h.engine.dispose()

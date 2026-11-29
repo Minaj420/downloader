@@ -20,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.jobs import (
+    PLEX_DESTINATION_MEDIA_KINDS,
     CollectionProfile,
     JobError,
     JobErrorCode,
@@ -44,6 +45,7 @@ from app.services.conversion_plan import plan_conversion, resolve_output_profile
 from app.services.job_runner import (
     _DESTINATION_UNAVAILABLE_DETAIL,
     _FFMPEG_KIND_TO_JOB_CODE,
+    _LIBRARY_COPY_FAILED,
     _REMUX_FALLBACK_SAVED,
     _TAG_FALLBACK_SAVED,
     _YT_DLP_KIND_TO_JOB_CODE,
@@ -59,6 +61,11 @@ from app.services.storage_service import (
 from app.services.text_tags import intended_text_tags
 
 logger = logging.getLogger(__name__)
+
+
+def library_copy_failed_message(source_order: int) -> str:
+    """Per-item copy warning (PRODUCT_SPEC §11): identifies the affected item."""
+    return f"Item {source_order}: {_LIBRARY_COPY_FAILED}"
 
 
 class ChildResult(StrEnum):
@@ -125,11 +132,26 @@ async def run_collection_child(
     is a per-call caller-owned sink: an Activity row is appended only right
     after its transaction committed, so the caller may publish it even when
     this call later raises (e.g. cancellation or cleanup failure).
+
+    Opt-in extra App Library copy (PRODUCT_SPEC §11): once this attempt's Plex
+    primary placement has returned (``execution.published``), a parent Cancel
+    event no longer interrupts the item; it completes with its copy attempt.
+    Caller/shutdown cancellation still interrupts it. Legacy is unchanged.
     """
     execution = _ChildExecution(job_id, owner_id, child_id, deps, cancel_event,
                                 processes, cancel_gate, committed_activities)
     task = asyncio.create_task(execution.run())
     cancel_task: asyncio.Task[None] | None = None
+    delivered = False
+
+    def interrupt() -> None:
+        # The owned task receives at most one cancellation.
+        nonlocal delivered
+        if not delivered and not task.done() and not execution.placing and (
+            execution.interrupted or not execution.published
+        ):
+            delivered = True
+            task.cancel()
 
     async def signal_cancel() -> None:
         def signal() -> None:
@@ -139,16 +161,21 @@ async def run_collection_child(
                 execution.stopped.set()
 
         await asyncio.to_thread(signal)
-        if not task.done() and not execution.placing:
-            task.cancel()
+        interrupt()
 
-    def cancel() -> None:
+    def cancel(caller: bool = False) -> None:
         nonlocal cancel_task
+        if caller:
+            # Caller/shutdown cancellation is never suppressed by publication.
+            execution.interrupted = True
         # This loop-local flag prevents catalog work while the signal waits for
         # a winning publish. It is deliberately NOT the storage predicate.
         execution.cancel_pending = True
         if cancel_task is None:
             cancel_task = asyncio.create_task(signal_cancel())
+        elif caller and cancel_task.done() and execution.published:
+            # Only a published item may have had its event signal suppressed.
+            interrupt()
 
     async def watch() -> None:
         await cancel_event.wait()
@@ -162,7 +189,7 @@ async def run_collection_child(
                 await asyncio.shield(task)
             except asyncio.CancelledError as exc:
                 cancellation = exc
-                cancel()
+                cancel(caller=True)
         if cancellation is not None:
             # Retrieve an error without letting it replace caller cancellation.
             if not task.cancelled():
@@ -182,7 +209,7 @@ async def run_collection_child(
                 await asyncio.shield(drain)
             except asyncio.CancelledError:
                 cancellation = asyncio.CancelledError()
-                cancel()
+                cancel(caller=True)
         # Own the signal helper as well as the execution/storage drain. Repeated
         # caller cancellation must neither cancel its to_thread waiter nor let
         # the attempt return while that thread still owns/waits for the gate.
@@ -211,6 +238,10 @@ class _ChildExecution:
         self.process: asyncio.subprocess.Process | None = None
         self.status = JobStatus.QUEUED
         self.placing = False
+        # Set only after this attempt's opt-in Plex primary placement returned.
+        self.published = False
+        # Caller/shutdown cancellation (never suppressed by ``published``).
+        self.interrupted = False
 
     async def check(self) -> None:
         if self.cancel_pending or self.cancel_event.is_set() or self.stopped.is_set():
@@ -371,6 +402,15 @@ class _ChildExecution:
                         )
                         tag_fallback = True
                 await self.transition(JobStatus.FINALIZING)
+                # Persisted opt-in (PRODUCT_SPEC §11) for a Plex parent only:
+                # otherwise the legacy placement call shape is unchanged.
+                # Storage attempts the copy only after a successful Plex
+                # publication and never consults cancellation for it.
+                copy_option: dict[str, Any] = (
+                    {"library_copy": True}
+                    if parent.library_copy_requested is True
+                    and parent.destination in PLEX_DESTINATION_MEDIA_KINDS else {}
+                )
                 # Storage owns the shielded thread drain. Signal cancellation
                 # through its predicate, rather than racing task.cancel()
                 # against that drain. Filename order comes only from the
@@ -393,6 +433,14 @@ class _ChildExecution:
                         source_identity=None if selection is None else selection.identity,
                         # Persisted parent destination; no fallback to another root.
                         destination=parent.destination,
+                        **copy_option,
+                    )
+                    # Same loop step as ``placing = False`` below: the cancel
+                    # signal can never observe neither flag. Proof is the
+                    # returned Plex primary of this attempt, not opt-in alone.
+                    self.published = (
+                        bool(copy_option) and placement.library_copy is not None
+                        and placement.storage_type == parent.destination
                     )
                 finally:
                     self.placing = False
@@ -400,7 +448,13 @@ class _ChildExecution:
                 if selection is not None:
                     # Closes the pin; only an unpublished own copy is unlinked.
                     selection.discard()
-            await self.check()
+            if self.published:
+                # A cooperative parent Cancel no longer stops this item; the
+                # durable completion CAS re-checks the opt-in for the marker.
+                if self.interrupted:
+                    raise asyncio.CancelledError
+            else:
+                await self.check()
             # Catalog facts come from this owned probe result only: the real
             # duration when representable, and the existing platform
             # detection semantics (extractor signature, URL host fallback).
@@ -408,17 +462,28 @@ class _ChildExecution:
             platform = detect_platform(source, child.source_url).value
             async with self.deps.session_factory() as session:
                 try:
-                    if not await stage_child_completion(
+                    completion = await stage_child_completion(
                         session, self.deps.storage, job_id=self.job_id,
                         owner_id=self.owner_id, child_id=child.id, selected=plan.selected,
                         placement=placement, duration_seconds=duration_seconds,
                         platform=platform, plan=conversion, dimensions=dimensions,
-                    ):
+                    )
+                    if not completion:
                         raise _LostClaim
+                    if completion.library_copy_failed:
+                        # Path-free; the storage reason token stays in the log.
+                        logger.warning(
+                            "extra App Library copy not recorded: job_id=%s child_id=%s",
+                            self.job_id, child.id,
+                        )
                     warnings: list[ActivityEvent] = []
                     for enabled, message in (
                         (remux_fallback, _REMUX_FALLBACK_SAVED),
                         (tag_fallback, _TAG_FALLBACK_SAVED),
+                        # Approved visible form "Item N: ...": N is the persisted
+                        # source ordinal only (no path, title or raw failure).
+                        (completion.library_copy_failed,
+                         library_copy_failed_message(child.source_order)),
                     ):
                         if enabled:
                             # Fixed shared text only; the child link lives in details.

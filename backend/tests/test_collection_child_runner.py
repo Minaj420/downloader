@@ -1087,7 +1087,7 @@ async def test_fallback_completion_rollback_leaves_no_warning_or_catalog(
                 await session.commit()
             real_completion = child_runner.stage_child_completion
 
-            async def staged(session: Any, *args: Any, **kwargs: Any) -> bool:
+            async def staged(session: Any, *args: Any, **kwargs: Any) -> Any:
                 won = await real_completion(session, *args, **kwargs)
                 # Real SQLite COMMIT failure after the warning is staged.
                 await session.execute(text("INSERT INTO child_commit_probe VALUES (1, 2)"))
@@ -1674,7 +1674,7 @@ async def test_tag_fallback_warning_requires_committed_completion(
                 await session.commit()
             real_completion = child_runner.stage_child_completion
 
-            async def staged(session: Any, *args: Any, **kwargs: Any) -> bool:
+            async def staged(session: Any, *args: Any, **kwargs: Any) -> Any:
                 won = await real_completion(session, *args, **kwargs)
                 # Real SQLite COMMIT failure after the warning is staged.
                 await session.execute(text("INSERT INTO child_commit_probe VALUES (1, 2)"))
@@ -1693,4 +1693,266 @@ async def test_tag_fallback_warning_requires_committed_completion(
         assert committed == [] and await h.warnings() == []
         assert not h.processes
     finally:
+        await h.engine.dispose()
+
+
+# --- M7-LibraryCopyCollection: opt-in extra App Library copy ---------------------------
+
+
+async def seed_copy(h: Harness, *, opt_in: bool = True, destination: str = "plex_music",
+                    mode: str = "audio") -> None:
+    async with h.sessions() as session:
+        await jobs.stage_collection_job(session, parent(
+            status="analyzing", collection_mode=mode, destination=destination,
+            library_copy_requested=opt_in,
+        ), [child(2, title="Track")], owner_id="owner")
+        await session.commit()
+
+
+def signal_probe(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Set when the child's gate signal returns, in the step that may interrupt.
+
+    A waiter wakes only after that same step decided whether to cancel the
+    owned task: deterministic, no timing sleep.
+    """
+    real = asyncio.to_thread
+    signalled = asyncio.Event()
+
+    async def to_thread(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        result = await real(func, *args, **kwargs)
+        if getattr(func, "__name__", "") == "signal":
+            signalled.set()
+        return result
+
+    monkeypatch.setattr(asyncio, "to_thread", to_thread)
+    return signalled
+
+
+def library_audio(h: Harness) -> list[str]:
+    return sorted(p.name for p in (h.storage.library_root / "audio").iterdir())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("opt_in,destination", [
+    (True, "plex_music"), (False, "plex_music"), (True, "app_library"),
+])
+async def test_opt_in_plex_child_publishes_extra_copy_as_one_logical_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opt_in: bool, destination: str,
+) -> None:
+    h, music, _ = _plex_harness(tmp_path)
+    calls: list[dict[str, Any]] = []
+    real = h.storage.place_child_final
+
+    async def place(key: str, output: Path, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return await real(key, output, **kwargs)
+
+    monkeypatch.setattr(h.storage, "place_child_final", place)
+    try:
+        await seed_copy(h, opt_in=opt_in, destination=destination)
+        assert await h.run() == ChildResult.COMPLETED
+        expected = opt_in and destination == "plex_music"
+        # Legacy/default and App Library parents keep the old call shape.
+        assert ("library_copy" in calls[0]) is expected
+        facts = await h.facts()
+        assert facts[0] == "completed" and facts[5] is not None
+        copies = sorted((c.storage_type, c.library_item_id) for c in facts[6])
+        if expected:
+            assert calls[0]["library_copy"] is True
+            assert copies == [("app_library", "child-2"), ("plex_music", "child-2")]
+            [plex], [library] = sorted(os.listdir(music)), library_audio(h)
+            assert (music / plex).stat().st_ino != (
+                h.storage.library_root / "audio" / library).stat().st_ino
+        else:
+            assert copies == [(destination, "child-2")]
+        assert await h.warnings() == []
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["write", "verify"])
+async def test_copy_failure_warning_is_committed_with_completion_and_path_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from app.services.job_runner import _LIBRARY_COPY_FAILED
+    from app.services.storage_service import MediaFileMissingError
+
+    h, music, _ = _plex_harness(tmp_path)
+    if failure == "write":
+        monkeypatch.setattr(h.storage, "_copy_to_library", lambda *args: (
+            StorageService._library_copy_failed("write_failed")))
+    else:
+        real_verify = h.storage.verify_media_file
+
+        def verify(storage_type: str, *args: Any) -> Any:
+            if storage_type == "app_library":
+                raise MediaFileMissingError(str(tmp_path))
+            return real_verify(storage_type, *args)
+
+        monkeypatch.setattr(h.storage, "verify_media_file", verify)
+    try:
+        await seed_copy(h)
+        committed: list[ActivityEvent] = []
+        assert await h.run(committed=committed) == ChildResult.COMPLETED
+        facts = await h.facts()
+        assert facts[0] == "completed"
+        # The missing copy is never represented as present.
+        assert [(c.storage_type, c.library_item_id) for c in facts[6]] == [
+            ("plex_music", "child-2")]
+        expected = f"Item 2: {_LIBRARY_COPY_FAILED}"
+        assert await warning_facts(h) == [
+            ("parent", "job", expected, {"child_id": "child-2"})]
+        assert [e.message for e in committed] == [expected]
+        assert str(tmp_path) not in expected and "Track" not in expected
+        assert len(os.listdir(music)) == 1
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["lost_claim", "commit"])
+async def test_copy_failure_warning_never_outlives_rolled_back_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from sqlalchemy import text
+
+    h, music, _ = _plex_harness(tmp_path)
+    monkeypatch.setattr(h.storage, "_copy_to_library", lambda *args: (
+        StorageService._library_copy_failed("write_failed")))
+    real_completion = child_runner.stage_child_completion
+    try:
+        await seed_copy(h)
+        if failure == "commit":
+            async with h.sessions() as session:
+                await session.execute(text(
+                    "CREATE TABLE copy_commit_probe (id INTEGER PRIMARY KEY, "
+                    "parent_id INTEGER REFERENCES copy_commit_probe(id) "
+                    "DEFERRABLE INITIALLY DEFERRED)"))
+                await session.commit()
+
+        async def staged(session: Any, *args: Any, **kwargs: Any) -> Any:
+            if failure == "lost_claim":
+                return None
+            result = await real_completion(session, *args, **kwargs)
+            assert result is not None and result.library_copy_failed
+            # Real SQLite COMMIT failure after the copy warning is staged.
+            await session.execute(text("INSERT INTO copy_commit_probe VALUES (1, 2)"))
+            return result
+
+        monkeypatch.setattr(child_runner, "stage_child_completion", staged)
+        committed: list[ActivityEvent] = []
+        if failure == "lost_claim":
+            assert await h.run(committed=committed) == ChildResult.SKIPPED
+        else:
+            with pytest.raises(JobError) as caught:
+                await h.run(committed=committed)
+            assert caught.value.code == JobErrorCode.INTERNAL_ERROR
+        facts = await h.facts()
+        assert facts[0] == "finalizing" and facts[2] == 0
+        assert facts[5] is None and facts[6] == []
+        assert committed == [] and await h.warnings() == []
+        # Placed-but-uncompleted Plex file (§51); never reported as completed.
+        assert len(os.listdir(music)) == 1
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("phase", ["before_completion", "during_completion"])
+@pytest.mark.parametrize("opt_in", [True, False])
+async def test_parent_cancel_after_publication_completes_only_opt_in_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, opt_in: bool,
+) -> None:
+    h, music, _ = _plex_harness(tmp_path)
+    signalled = signal_probe(monkeypatch)
+    real_completion = child_runner.stage_child_completion
+
+    async def durable_cancel() -> None:
+        # Cancel after the publication returned: marker commit, then signal
+        # under the shared publication gate (as JobService does).
+        async with h.sessions() as writer:
+            assert await stage_collection_cancel_request(
+                writer, job_id="parent", owner_id="owner") == (
+                    CollectionCancelRequestOutcome.STAGED)
+            await writer.commit()
+        with h.gate:
+            h.adapters.cancel.set()
+
+    async def staged(session: Any, *args: Any, **kwargs: Any) -> Any:
+        if phase == "before_completion":
+            await durable_cancel()
+            await signalled.wait()  # An interrupted legacy child stops here.
+            return await real_completion(session, *args, **kwargs)
+        result = await real_completion(session, *args, **kwargs)
+        with h.gate:  # Late signal while this completion holds the writer.
+            h.adapters.cancel.set()
+        await signalled.wait()
+        return result
+
+    monkeypatch.setattr(child_runner, "stage_child_completion", staged)
+    try:
+        await seed_copy(h, opt_in=opt_in)
+        if opt_in:
+            assert await h.run() == ChildResult.COMPLETED
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await h.run()
+        assert signalled.is_set() and h.adapters.cancel.is_set()
+        facts = await h.facts()
+        async with h.sessions() as session:
+            marker = await session.scalar(select(DownloadJob.collection_cancel_requested_at))
+        assert (marker is not None) is (phase == "before_completion")
+        if opt_in:
+            assert facts[:4] == ("completed", "analyzing", 1, 0)
+            assert sorted(c.storage_type for c in facts[6]) == ["app_library", "plex_music"]
+            assert not (tmp_path / "staging" / "child-2").exists()
+        else:
+            assert facts[0] == "finalizing" and facts[5] is None and facts[6] == []
+        assert len(os.listdir(music)) == 1
+        assert not h.processes
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("event_first", [True, False])
+async def test_caller_cancel_after_publication_is_never_suppressed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event_first: bool,
+) -> None:
+    h, music, _ = _plex_harness(tmp_path)
+    signalled = signal_probe(monkeypatch)
+    entered, hold = asyncio.Event(), asyncio.Event()
+    reached: list[str] = []
+
+    async def staged(session: Any, *args: Any, **kwargs: Any) -> Any:
+        if event_first:
+            with h.gate:
+                h.adapters.cancel.set()
+            await signalled.wait()  # Suppressed for the published item.
+        entered.set()
+        try:
+            await hold.wait()
+        finally:
+            reached.append("interrupted")
+        return None
+
+    monkeypatch.setattr(child_runner, "stage_child_completion", staged)
+    task = None
+    try:
+        await seed_copy(h)
+        task = asyncio.create_task(h.run())
+        await asyncio.wait_for(entered.wait(), 5)
+        assert not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert reached == ["interrupted"] and not hold.is_set()
+        facts = await h.facts()
+        assert facts[0] == "finalizing" and facts[5] is None and facts[6] == []
+        assert len(os.listdir(music)) == 1 and not h.processes
+    finally:
+        hold.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
         await h.engine.dispose()

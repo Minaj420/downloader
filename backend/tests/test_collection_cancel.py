@@ -1,4 +1,5 @@
 import asyncio
+import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,14 +12,16 @@ from sqlalchemy.exc import IntegrityError
 from app.domain.actors import Actor
 from app.domain.jobs import JobError, JobErrorCode
 from app.models.jobs import ActivityEvent, DownloadJob, JobItem
+from app.models.library import LibraryItem, MediaFile
 from app.repositories import jobs
 from app.services import collection_persistence as persistence
 from app.services import job_service as service_module
+from app.services.collection_parent_runner import run_collection_parent
 from app.services.event_bus import EventBus
 from app.services.job_runner import RunnerDeps
 from app.services.job_service import JobService
 from app.services.queue_manager import QueueManager
-from tests.test_collection_child_runner import Harness
+from tests.test_collection_child_runner import Harness, _plex_harness
 from tests.test_collection_persistence import complete, placed, snapshot
 from tests.test_collection_repository import child, factory, parent
 
@@ -442,4 +445,400 @@ async def test_shield_owns_transaction_return_and_close_through_publication(
         release.set()
         if request is not None:
             await asyncio.gather(request, return_exceptions=True)
+        await engine.dispose()
+
+
+# --- M7-LibraryCopyCollection: Cancel serialized with the Plex publication gate --------
+
+
+class ProbeGate:
+    """The shared publication gate, observing who tries to take it (no timing)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.loop = asyncio.get_running_loop()
+        self.acquiring = asyncio.Event()  # Cancel/signal via ``acquire()``
+        self.entering = asyncio.Event()  # storage/child signal via ``with``
+
+    def acquire(self) -> bool:
+        self.loop.call_soon_threadsafe(self.acquiring.set)
+        return self.lock.acquire()
+
+    def release(self) -> None:
+        self.lock.release()
+
+    def locked(self) -> bool:
+        return self.lock.locked()
+
+    def __enter__(self) -> None:
+        self.loop.call_soon_threadsafe(self.entering.set)
+        self.lock.acquire()
+
+    def __exit__(self, *args: Any) -> None:
+        self.lock.release()
+
+
+async def copy_attempt(
+    tmp_path: Path, *, opt_in: bool,
+) -> tuple[Harness, Path, JobService, QueueManager, RecordingBus, ProbeGate]:
+    h, music, _ = _plex_harness(tmp_path)
+    service, manager, bus = runtime(h.sessions)
+    gate = ProbeGate()
+    manager._processes = h.processes
+    manager._cancel_events["parent"] = h.adapters.cancel
+    manager._cancel_gates["parent"] = cast(threading.Lock, gate)
+    async with h.sessions() as session:
+        await jobs.stage_collection_job(session, parent(
+            collection_mode="audio", destination="plex_music", library_copy_requested=opt_in,
+        ), [child(1, status="failed", error_code="network_error", error_detail="real"),
+            child(2, title="Track"), child(9, title="Next")], owner_id="owner")
+        await session.commit()
+    return h, music, service, manager, bus, gate
+
+
+def start_attempt(h: Harness, manager: QueueManager, bus: RecordingBus,
+                  gate: ProbeGate) -> asyncio.Task[Any]:
+    attempt = asyncio.create_task(run_collection_parent(
+        "parent", "owner", deps=h.deps, cancel_event=h.adapters.cancel,
+        processes=h.processes, cancel_gate=cast(threading.Lock, gate), bus=bus))
+    manager._tasks["parent"] = cast(asyncio.Task[None], attempt)
+    return attempt
+
+
+def block_sibling_probe(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The next sibling (if it starts at all) waits until Cancel interrupts it."""
+    real_probe = h.adapters.probe_child
+
+    async def probe(url: str) -> dict[str, Any]:
+        if url.endswith("/9"):
+            await asyncio.Event().wait()
+        return await real_probe(url)
+
+    monkeypatch.setattr(h.adapters, "probe_child", probe)
+
+
+async def catalog(h: Harness) -> tuple[list[str], list[tuple[str, str]], list[str | None]]:
+    async with h.sessions() as session:
+        items = (await session.scalars(select(LibraryItem.id))).all()
+        files = (await session.execute(select(MediaFile.storage_type,
+                                              MediaFile.library_item_id))).all()
+        reasons = (await session.scalars(select(JobItem.error_detail)
+                                         .order_by(JobItem.source_order))).all()
+    return list(items), sorted((str(a), str(b)) for a, b in files), list(reasons)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("opt_in", [True, False])
+async def test_publication_before_cancel_completes_only_opt_in_item_and_cancels_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opt_in: bool,
+) -> None:
+    h, music, service, manager, bus, gate = await copy_attempt(tmp_path, opt_in=opt_in)
+    block_sibling_probe(h, monkeypatch)
+    published, release = asyncio.Event(), threading.Event()
+    real_link = os.link
+    links: list[str] = []
+    gated: list[str] = []
+    real_gated = manager.commit_collection_cancel_under_gate
+
+    async def spy_gated(job_id: str, commit: Any) -> Any:
+        gated.append(job_id)
+        return await real_gated(job_id, commit)
+
+    def link(src: Any, dst: Any, **kwargs: Any) -> None:
+        real_link(src, dst, **kwargs)
+        if not str(dst).startswith("."):
+            links.append(str(dst))
+            if len(links) == 1:
+                # Plex primary is visible; storage still holds the publish gate.
+                gate.loop.call_soon_threadsafe(published.set)
+                assert release.wait(5)
+
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(manager, "commit_collection_cancel_under_gate", spy_gated)
+    attempt = request = None
+    try:
+        attempt = start_attempt(h, manager, bus, gate)
+        await asyncio.wait_for(published.wait(), 5)
+        request = asyncio.create_task(service.cancel_job(Actor(id="owner"), "parent"))
+        await asyncio.wait_for(gate.acquiring.wait(), 5)
+        async with h.sessions() as observer:
+            marker = await observer.scalar(select(DownloadJob.collection_cancel_requested_at))
+        # Opt-in: the durable marker waits behind the winning publication.
+        # Legacy: commit first, then only the signal waits for the gate.
+        assert (marker is None) is opt_in
+        assert not h.adapters.cancel.is_set()
+        release.set()
+        result = await asyncio.wait_for(request, 5)
+        await asyncio.gather(attempt, return_exceptions=True)
+        assert gated == (["parent"] if opt_in else [])
+        assert result.collection_cancel_requested_at is not None
+        assert (result.status, result.total_items, result.completed_items,
+                result.failed_items) == ("cancelled", 3, int(opt_in), 1)
+        async with h.sessions() as session:
+            rows = (await session.scalars(select(JobItem).order_by(JobItem.source_order))).all()
+        assert [r.status for r in rows] == [
+            "failed", "completed" if opt_in else "cancelled", "cancelled"]
+        items, files, reasons = await catalog(h)
+        assert reasons[0] == "real"  # Already terminal sibling keeps its reason.
+        assert len(os.listdir(music)) == 1  # The Plex file is never deleted.
+        library = sorted(p.name for p in (h.storage.library_root / "audio").iterdir())
+        if opt_in:
+            assert items == ["child-2"]
+            assert files == [("app_library", "child-2"), ("plex_music", "child-2")]
+            assert len(library) == 1
+        else:
+            assert items == [] and files == [] and library == []
+        assert bus.events[-1]["event"] == "job.cancelled"
+        assert not gate.locked() and manager._cancel_gates["parent"] is gate
+    finally:
+        release.set()
+        h.adapters.cancel.set()
+        for task in (request, attempt):
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_cancel_commit_holding_gate_prevents_any_opt_in_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h, music, service, manager, bus, gate = await copy_attempt(tmp_path, opt_in=True)
+    placing, go = asyncio.Event(), asyncio.Event()
+    committing, release_commit = asyncio.Event(), asyncio.Event()
+    real_place = h.storage.place_child_final
+    real_stage = service_module.stage_collection_cancel_request
+
+    async def place(*args: Any, **kwargs: Any) -> Any:
+        placing.set()
+        await go.wait()
+        return await real_place(*args, **kwargs)
+
+    async def stage(session: Any, **kwargs: Any) -> Any:
+        result = await real_stage(session, **kwargs)
+        committing.set()
+        await release_commit.wait()
+        return result
+
+    monkeypatch.setattr(h.storage, "place_child_final", place)
+    monkeypatch.setattr(service_module, "stage_collection_cancel_request", stage)
+    attempt = request = None
+    try:
+        attempt = start_attempt(h, manager, bus, gate)
+        await asyncio.wait_for(placing.wait(), 5)
+        request = asyncio.create_task(service.cancel_job(Actor(id="owner"), "parent"))
+        await asyncio.wait_for(committing.wait(), 5)
+        assert gate.locked() and not h.adapters.cancel.is_set()
+        go.set()
+        await asyncio.wait_for(gate.entering.wait(), 5)  # Storage waits for the gate.
+        # Only storage's own hidden temporary copy exists; nothing is visible.
+        assert [n for n in os.listdir(music) if not n.startswith(".")] == []
+        release_commit.set()
+        result = await asyncio.wait_for(request, 5)
+        outcome = (await asyncio.gather(attempt, return_exceptions=True))[0]
+        assert isinstance(outcome, asyncio.CancelledError)
+        assert (result.status, result.completed_items, result.failed_items) == (
+            "cancelled", 0, 1)
+        async with h.sessions() as session:
+            rows = (await session.scalars(select(JobItem).order_by(JobItem.source_order))).all()
+        assert [r.status for r in rows] == ["failed", "cancelled", "cancelled"]
+        assert await catalog(h) == ([], [], ["real", None, None])
+        assert os.listdir(music) == []
+        assert list((h.storage.library_root / "audio").iterdir()) == []
+        # Nothing partial was published; the staged output stays for Retry.
+        assert (tmp_path / "staging" / "child-2").exists()
+        assert not gate.locked()
+    finally:
+        go.set()
+        release_commit.set()
+        h.adapters.cancel.set()
+        for task in (request, attempt):
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("opt_in", [True, False])
+async def test_unregistered_attempt_gets_the_shared_gate_before_marker_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opt_in: bool,
+) -> None:
+    engine, sessions = factory(tmp_path)
+    service, manager, bus = runtime(sessions)
+    real_stage = service_module.stage_collection_cancel_request
+    seen: list[threading.Lock | None] = []
+
+    async def stage(session: Any, **kwargs: Any) -> Any:
+        if opt_in:
+            # What a racing claim registration does: it must get the very gate
+            # this Cancel already holds, before the marker is committed.
+            registered = manager._cancel_gates.setdefault("parent", threading.Lock())
+            assert registered.locked() and not manager.cancel_event_for("parent").is_set()
+            seen.append(registered)
+        else:
+            seen.append(manager._cancel_gates.get("parent"))
+        return await real_stage(session, **kwargs)
+
+    monkeypatch.setattr(service_module, "stage_collection_cancel_request", stage)
+    try:
+        async with sessions() as session:
+            await jobs.stage_collection_job(session, parent(
+                collection_mode="audio", destination="plex_music",
+                library_copy_requested=opt_in), [child(2)], owner_id="owner")
+            await session.commit()
+        assert manager._cancel_gates == {}
+        record = await service.cancel_job(Actor(id="owner"), "parent")
+        assert record.status == "cancelled" and record.collection_cancel_requested_at
+        assert manager.cancel_event_for("parent").is_set()
+        if opt_in:
+            assert manager._cancel_gates["parent"] is seen[0]
+            assert not seen[0].locked()
+        else:
+            assert seen == [None] and manager._cancel_gates == {}  # Legacy unchanged.
+        await manager._claim_and_run()
+        assert manager._tasks == {}  # No claim after the marker.
+        assert [e["event"] for e in bus.events] == [
+            "activity.created", "job.updated", "activity.created", "activity.created",
+            "job.cancelled"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_production_claim_racing_held_gated_marker_commit_never_starts_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h, music, _ = _plex_harness(tmp_path)
+    bus = RecordingBus()
+    # Real collection-enabled production dispatch (not a simulated claim).
+    manager = QueueManager(session_factory=h.sessions,
+                           deps=cast(RunnerDeps, SimpleNamespace(bus=bus)),
+                           concurrency=1, poll_interval_seconds=1, collection_deps=h.deps)
+    service = JobService(h.sessions, manager, bus)
+    read, committing, release_commit = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_claimable = jobs.claimable_queued_jobs
+    real_stage = service_module.stage_collection_cancel_request
+    claimed: list[str] = []
+    real_claim = jobs.stage_collection_claim
+
+    async def claimable(session: Any, **kwargs: Any) -> Any:
+        rows = await real_claimable(session, **kwargs)
+        if not read.is_set():
+            # The claim loop already read the queued parent; Cancel now takes
+            # the lifecycle lock, creates the absent gate and holds its commit.
+            read.set()
+            await committing.wait()
+        return rows
+
+    async def stage(session: Any, **kwargs: Any) -> Any:
+        result = await real_stage(session, **kwargs)  # Marker staged, not committed.
+        committing.set()
+        await release_commit.wait()
+        return result
+
+    async def claim(session: Any, job_id: str, owner_id: str) -> bool:
+        claimed.append(job_id)
+        return await real_claim(session, job_id, owner_id)
+
+    monkeypatch.setattr(jobs, "claimable_queued_jobs", claimable)
+    monkeypatch.setattr(service_module, "stage_collection_cancel_request", stage)
+    monkeypatch.setattr(jobs, "stage_collection_claim", claim)
+    request = loop_claim = None
+    try:
+        async with h.sessions() as session:
+            await jobs.stage_collection_job(session, parent(
+                collection_mode="audio", destination="plex_music", library_copy_requested=True,
+            ), [child(2, title="Track")], owner_id="owner")
+            await session.commit()
+        assert manager._cancel_gates == {} and manager._tasks == {}
+        loop_claim = asyncio.create_task(manager._claim_and_run())
+        await asyncio.wait_for(read.wait(), 5)
+        request = asyncio.create_task(service.cancel_job(Actor(id="owner"), "parent"))
+        await asyncio.wait_for(committing.wait(), 5)
+        gate = manager._cancel_gates["parent"]  # Created by Cancel, held.
+        assert gate.locked() and not manager.cancel_event_for("parent").is_set()
+        await asyncio.wait_for(loop_claim, 5)
+        assert manager._tasks == {} and claimed == []  # Skipped under the lock.
+        assert manager._cancel_gates["parent"] is gate
+        release_commit.set()
+        record = await asyncio.wait_for(request, 5)
+        assert record.status == "cancelled" and record.collection_cancel_requested_at
+        old_event = manager.cancel_event_for("parent")
+        assert old_event.is_set() and not gate.locked()
+        await manager._claim_and_run()
+        assert manager._tasks == {} and claimed == []  # Still no claim after Cancel.
+        retried = await service.retry_job(Actor(id="owner"), "parent")
+        assert retried is not None and retried.status == "queued"
+        assert retried.collection_cancel_requested_at is None
+        # Retry dropped the old runtime; the fresh attempt gets its own.
+        assert "parent" not in manager._cancel_gates
+        await manager._claim_and_run()
+        attempt = manager._tasks["parent"]
+        assert manager._cancel_gates["parent"] is not gate
+        assert manager.cancel_event_for("parent") is not old_event
+        assert not manager.cancel_event_for("parent").is_set()
+        await asyncio.wait_for(attempt, 5)
+        assert claimed == ["parent"]
+        async with h.sessions() as session:
+            final = await jobs.get_job(session, "parent", "owner")
+            files = (await session.scalars(select(MediaFile.storage_type))).all()
+        assert final is not None and final.status == "completed"
+        assert sorted(files) == ["app_library", "plex_music"]
+        assert len(os.listdir(music)) == 1
+    finally:
+        release_commit.set()
+        committing.set()
+        for task in (loop_claim, request, *manager._tasks.values()):
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["acquire", "commit", "failure"])
+async def test_gated_cancel_owns_gate_and_transaction_through_caller_cancellation(
+    tmp_path: Path, mode: str,
+) -> None:
+    engine, sessions = factory(tmp_path)
+    _, manager, _ = runtime(sessions)
+    gate = ProbeGate()
+    manager._cancel_gates["parent"] = cast(threading.Lock, gate)
+    started, hold = asyncio.Event(), asyncio.Event()
+    if mode == "acquire":
+        gate.lock.acquire()  # A winning publication currently holds the gate.
+
+    async def commit() -> str:
+        started.set()
+        if mode == "commit":
+            await hold.wait()
+        if mode == "failure":
+            raise RuntimeError("commit failed")
+        return "committed"
+
+    task = asyncio.create_task(manager.commit_collection_cancel_under_gate("parent", commit))
+    try:
+        await asyncio.wait_for((gate.acquiring if mode == "acquire" else started).wait(), 5)
+        if mode != "failure":
+            for _ in range(3):
+                task.cancel()
+                await checkpoint()
+                assert not task.done()
+                assert started.is_set() is (mode == "commit")
+                assert gate.locked() and not manager.cancel_event_for("parent").is_set()
+            if mode == "acquire":
+                gate.lock.release()
+            hold.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            assert started.is_set() and manager.cancel_event_for("parent").is_set()
+        else:
+            with pytest.raises(RuntimeError):
+                await asyncio.wait_for(task, 5)
+            assert not manager.cancel_event_for("parent").is_set()  # No signal.
+        assert not gate.locked()
+    finally:
+        hold.set()
+        if gate.locked() and mode == "acquire" and not started.is_set():
+            gate.lock.release()
+        await asyncio.gather(task, return_exceptions=True)
         await engine.dispose()

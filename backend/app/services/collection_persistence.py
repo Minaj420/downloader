@@ -4,6 +4,7 @@ All operations stage into the caller's transaction. Callers must roll back on
 any exception, commit before publishing, and drain old helpers before reset.
 """
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, cast
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.domain.analysis import NormalizedFormat
 from app.domain.jobs import (
     ACTIVE_JOB_STATUSES,
+    PLEX_DESTINATION_MEDIA_KINDS,
     RETRY_QUEUED_EVENT_TYPE,
     RETRY_QUEUED_MESSAGE,
     JobError,
@@ -28,8 +30,17 @@ from app.models.library import LibraryItem, MediaFile
 from app.repositories import jobs
 from app.repositories.activity import add_activity_event
 from app.services.conversion_plan import ConversionPlan
-from app.services.library_service import stage_media_catalog_reference
-from app.services.storage_service import PlacementResult, StorageService
+from app.services.library_service import (
+    LibraryCopyCatalogInput,
+    LibraryCopyCatalogOutcome,
+    stage_media_catalog_reference,
+)
+from app.services.storage_service import (
+    LibraryCopyFailed,
+    LibraryCopyPlaced,
+    PlacementResult,
+    StorageService,
+)
 
 
 class CollectionCancelRequestOutcome(StrEnum):
@@ -42,6 +53,18 @@ class CollectionRecoveryOutcome(StrEnum):
     STAGED = "staged"
     NO_CHANGE = "no_change"
     UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True, slots=True)
+class ChildCompletion:
+    """A staged (not yet committed) child completion; a lost CAS is ``None``.
+
+    ``library_copy_failed``: the requested extra App Library copy is not
+    represented (storage write or catalog re-verification failed); the
+    caller stages its fixed warning in this same transaction.
+    """
+
+    library_copy_failed: bool = False
 
 
 async def stage_collection_startup_recovery(
@@ -439,26 +462,43 @@ async def stage_child_completion(
     child_id: str, selected: NormalizedFormat, placement: PlacementResult,
     duration_seconds: float | None = None, platform: str | None = None,
     plan: ConversionPlan | None = None, dimensions: VideoDimensions | None = None,
-) -> bool:
+) -> ChildCompletion | None:
     """CAS -> catalog insert/reverify -> aggregates, all in one caller transaction.
 
-    Placement must already be finalized by StorageService. Losing CAS never
-    builds/inserts catalog rows; stable identity collision raises, never upserts.
-    A converted output takes its codec from ``plan`` and keeps the source
+    Placement must already be finalized by StorageService. Losing CAS (``None``)
+    never builds/inserts catalog rows; stable identity collision raises, never
+    upserts. A converted output takes its codec from ``plan`` and keeps the source
     bitrate only for a pure stream copy. The placement is always the newly
     published file. A video's resolution is the measured short-edge label
     (``dimensions``), never the analysis label; unknown stays null.
+
+    Opt-in extra App Library copy (PRODUCT_SPEC §11, ARCHITECTURE §35): a
+    returned Plex primary carrying ``placement.library_copy`` is this attempt's
+    publication proof. Only then may completion use the published-completion
+    CAS, which bypasses a durable Cancel marker solely for a parent that also
+    durably opted in for that same Plex destination. A placed copy becomes a
+    second ``media_files`` row of the same item; a failed copy or a failed copy
+    re-verification stages no copy row and reports ``library_copy_failed``.
+    Primary verification/insert/counter failures still raise (caller rollback).
     """
     now = datetime.now(UTC)
-    won = await jobs._stage_collection_child_cas(
-        session, job_id, owner_id, child_id, "finalizing", dict(
-            status="completed", progress_percent=100.0,
-            final_path=placement.relative_path, completed_at=now,
-            speed_bytes_per_second=None, eta_seconds=None,
-        ),
+    values: dict[str, Any] = dict(
+        status="completed", progress_percent=100.0,
+        final_path=placement.relative_path, completed_at=now,
+        speed_bytes_per_second=None, eta_seconds=None,
     )
+    copy = placement.library_copy
+    # Proof of THIS attempt's opt-in Plex publication (placed or failed copy);
+    # the published CAS below re-checks durable opt-in/destination.
+    published = copy is not None and placement.storage_type in PLEX_DESTINATION_MEDIA_KINDS
+    if published:
+        won = await jobs._stage_collection_published_completion_cas(
+            session, job_id, owner_id, child_id, placement.storage_type, values)
+    else:
+        won = await jobs._stage_collection_child_cas(
+            session, job_id, owner_id, child_id, "finalizing", values)
     if not won:
-        return False
+        return None
     parent, child = (await session.execute(
         select(DownloadJob, JobItem).join(JobItem, JobItem.job_id == DownloadJob.id)
         .where(DownloadJob.id == job_id, JobItem.id == child_id)
@@ -490,8 +530,32 @@ async def stage_child_completion(
         library_item_id=child.id, storage_type=placement.storage_type,
         path=placement.relative_path, size_bytes=placement.size_bytes, created_at=now,
     )
-    await stage_media_catalog_reference(
-        session, storage, item, media, placement_identity=placement.identity
-    )
+    copy_input: LibraryCopyCatalogInput | None = None
+    if isinstance(copy, LibraryCopyPlaced):
+        copy_input = LibraryCopyCatalogInput(MediaFile(
+            library_item_id=child.id, storage_type=copy.placement.storage_type,
+            path=copy.placement.relative_path, size_bytes=copy.placement.size_bytes,
+            created_at=now,
+        ), copy.placement.identity)
+    if not published:
+        # Legacy/default call shape is unchanged.
+        await stage_media_catalog_reference(
+            session, storage, item, media, placement_identity=placement.identity
+        )
+        copy_failed = False
+    elif copy_input is None:
+        # Opt-in publication whose copy placement failed: no copy row, but the
+        # started primary verification is drained on external cancellation.
+        await stage_media_catalog_reference(
+            session, storage, item, media, placement_identity=placement.identity,
+            drain_primary_verification=True,
+        )
+        copy_failed = isinstance(copy, LibraryCopyFailed)
+    else:
+        outcome = await stage_media_catalog_reference(
+            session, storage, item, media, placement_identity=placement.identity,
+            library_copy=copy_input, drain_primary_verification=True,
+        )
+        copy_failed = outcome is not LibraryCopyCatalogOutcome.STAGED
     await jobs.stage_collection_aggregates(session, job_id, owner_id)
-    return True
+    return ChildCompletion(library_copy_failed=copy_failed)

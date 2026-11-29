@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.database import create_engine_and_sessionmaker, run_migrations
 from app.models.jobs import ActivityEvent, DownloadJob, JobItem
+from app.repositories import jobs
 from app.repositories.activity import add_activity_event
 from app.repositories.jobs import add_job, get_job, list_job_items, stage_collection_job
 from app.services.collection_persistence import (
@@ -340,6 +341,52 @@ def test_legacy_single_construction_without_new_fields(tmp_path: Path) -> None:
                 ) == (1, 0, 0)
                 assert loaded.collection_mode is None and loaded.collection_profile_json is None
                 assert await list_job_items(session, "parent", "owner") == []
+        finally:
+            await engine.dispose()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("marker", [False, True])
+def test_published_completion_primitive_is_completion_only_and_opt_in_scoped(
+    tmp_path: Path, marker: bool,
+) -> None:
+    async def scenario() -> None:
+        engine, sessions = factory(tmp_path)
+        try:
+            async with sessions() as session:
+                await stage_collection_job(session, parent(
+                    status="analyzing", destination="plex_music", library_copy_requested=True,
+                ), [child(1, status="finalizing"), child(2, status="downloading")],
+                    owner_id="owner")
+                await session.commit()
+            if marker:
+                async with sessions() as session:
+                    assert await stage_collection_cancel_request(
+                        session, job_id="parent", owner_id="owner") == (
+                            CollectionCancelRequestOutcome.STAGED)
+                    await session.commit()
+            done = {"status": "completed", "progress_percent": 100.0}
+            async with sessions() as session:
+                for destination, values in (("app_library", done),
+                                            ("plex_music", {"status": "failed"})):
+                    with pytest.raises(ValueError):
+                        await jobs._stage_collection_published_completion_cas(
+                            session, "parent", "owner", "child-1", destination, values)
+                # Wrong Plex root for this parent, or a non-finalizing child: no row.
+                assert not await jobs._stage_collection_published_completion_cas(
+                    session, "parent", "owner", "child-1", "plex_video", done)
+                assert not await jobs._stage_collection_published_completion_cas(
+                    session, "parent", "owner", "child-2", "plex_music", done)
+                # The generic CAS keeps its marker predicate for the opt-in parent.
+                assert await jobs._stage_collection_child_cas(
+                    session, "parent", "owner", "child-2", "downloading",
+                    {"progress_percent": 5.0}) is (not marker)
+                assert await jobs._stage_collection_published_completion_cas(
+                    session, "parent", "owner", "child-1", "plex_music", done)
+                await session.rollback()
+            async with sessions() as session:
+                rows = await list_job_items(session, "parent", "owner")
+                assert [r.status for r in rows] == ["finalizing", "downloading"]
         finally:
             await engine.dispose()
     asyncio.run(scenario())

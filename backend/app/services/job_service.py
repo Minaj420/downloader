@@ -31,6 +31,7 @@ from app.domain.jobs import (
     CLEAR_HISTORY_WARNING_MESSAGE,
     JOB_DESTINATIONS,
     ORIGINAL_OUTPUT_PROFILE,
+    PLEX_DESTINATION_MEDIA_KINDS,
     RETRY_QUEUED_EVENT_TYPE,
     RETRY_QUEUED_MESSAGE,
     ClearHistoryError,
@@ -487,9 +488,14 @@ class JobService:
                 detail=f"job {job_id} not found for owner",
             )
         if record.job_type == "collection":
+            # Immutable persisted opt-in for a Plex parent (PRODUCT_SPEC §11):
+            # only then is the marker commit serialized with the publish gate.
+            gated = (record.library_copy_requested is True
+                     and record.destination in PLEX_DESTINATION_MEDIA_KINDS)
             # Own the ENTIRE durable lifecycle, including request commit/session
             # close, signal, thread/attempt drain, settlement and publication.
-            operation = self._queue_manager.own_operation(self._cancel_collection(actor, job_id))
+            operation = self._queue_manager.own_operation(
+                self._cancel_collection(actor, job_id, gated=gated))
             cancelled = False
             while True:
                 try:
@@ -518,7 +524,9 @@ class JobService:
         assert refreshed is not None
         return refreshed
 
-    async def _cancel_collection(self, actor: Actor, job_id: str) -> DownloadJob:
+    async def _accept_collection_cancel(
+        self, actor: Actor, job_id: str,
+    ) -> tuple[CollectionCancelRequestOutcome, list[Any]]:
         async with self._session_factory() as session:
             try:
                 outcome = await stage_collection_cancel_request(
@@ -538,12 +546,26 @@ class JobService:
                 # is not a substitute for an explicit whole-transaction rollback.
                 await session.rollback()
                 raise
+        return outcome, request_events
+
+    async def _cancel_collection(
+        self, actor: Actor, job_id: str, *, gated: bool = False,
+    ) -> DownloadJob:
+        if gated:
+            # Commit and signal under the Plex publication gate; publication
+            # below happens after the gate is released.
+            accepted = await self._queue_manager.commit_collection_cancel_under_gate(
+                job_id, lambda: self._accept_collection_cancel(actor, job_id))
+            outcome, request_events = accepted
+        else:
+            outcome, request_events = await self._accept_collection_cancel(actor, job_id)
         if outcome == CollectionCancelRequestOutcome.STAGED:
             self._publish_collection_activities(request_events)
             fresh = await self.get_job(actor, job_id)
             if fresh is not None:
                 self._queue_manager.publish_snapshot("job.updated", fresh)
-        await self._queue_manager.request_collection_cancel(job_id)
+        if not gated:
+            await self._queue_manager.request_collection_cancel(job_id)
         await self._queue_manager.wait_for_attempt(job_id, retrieve_outcome=True)
         async with self._session_factory() as session:
             # Capture the boundary within this fresh writer transaction; publish

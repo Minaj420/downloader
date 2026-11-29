@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from app.domain.jobs import JobError, JobErrorCode
 from app.integrations.ffmpeg import FFmpegError, FFmpegFailureCause, FFmpegFailureKind
 from app.models.jobs import ActivityEvent, DownloadJob, JobItem
 from app.models.library import LibraryItem, MediaFile
-from app.repositories import jobs
+from app.repositories import activity, jobs
 from app.services import collection_child_runner as child_runner
 from app.services import collection_parent_runner as runner
 from app.services.collection_child_runner import ChildResult
@@ -956,7 +957,7 @@ async def test_parent_publishes_only_commit_confirmed_child_warning(
     real_completion = child_runner.stage_child_completion
     per_child(h, monkeypatch, {"2": "fallback"})
 
-    async def staged(session: Any, *args: Any, **kwargs: Any) -> bool:
+    async def staged(session: Any, *args: Any, **kwargs: Any) -> Any:
         won = await real_completion(session, *args, **kwargs)
         if case == "commit_failure":
             await session.execute(text("INSERT INTO parent_commit_probe VALUES (1, 2)"))
@@ -1041,7 +1042,7 @@ async def test_parent_publishes_child_tag_warning_only_after_commit(
     bus = RecordingBus()
     real_completion = child_runner.stage_child_completion
 
-    async def staged(session: Any, *args: Any, **kwargs: Any) -> bool:
+    async def staged(session: Any, *args: Any, **kwargs: Any) -> Any:
         won = await real_completion(session, *args, **kwargs)
         if case == "commit_failure":
             # Real SQLite COMMIT failure after the tag warning is staged.
@@ -1090,6 +1091,85 @@ async def test_parent_publishes_child_tag_warning_only_after_commit(
                 row = await session.get(JobItem, "child-2")
                 item = await session.get(LibraryItem, "child-2")
             assert row is not None and row.status == "finalizing" and item is None
+        assert not h.processes
+    finally:
+        await h.engine.dispose()
+
+
+# --- M7-LibraryCopyCollection: per-item copy warning publication -----------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["committed", "commit_failure"])
+async def test_parent_publishes_per_item_copy_warning_only_after_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from app.services.job_runner import _LIBRARY_COPY_FAILED
+    from app.services.storage_service import StorageService
+    from tests.test_collection_child_runner import _plex_harness
+
+    h, music, _ = _plex_harness(tmp_path)
+    bus = RecordingBus()
+    real_completion = child_runner.stage_child_completion
+    failing = {"child-2"} if case == "commit_failure" else set()
+
+    def copy(source: Any, media_kind: str, names: Any) -> Any:
+        return StorageService._library_copy_failed("write_failed")
+
+    async def staged(session: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await real_completion(session, *args, **kwargs)
+        if kwargs["child_id"] in failing:
+            # Real SQLite COMMIT failure after the copy warning is staged.
+            await session.execute(text("INSERT INTO copy_commit_probe VALUES (1, 2)"))
+        return result
+
+    monkeypatch.setattr(h.storage, "_copy_to_library", copy)
+    monkeypatch.setattr(child_runner, "stage_child_completion", staged)
+    try:
+        async with h.sessions() as session:
+            await jobs.stage_collection_job(session, parent(
+                collection_mode="audio", destination="plex_music", library_copy_requested=True,
+            ), [child(2, title="A"), child(9, title="B")], owner_id="owner")
+            await session.execute(text(
+                "CREATE TABLE copy_commit_probe (id INTEGER PRIMARY KEY, "
+                "parent_id INTEGER REFERENCES copy_commit_probe(id) "
+                "DEFERRABLE INITIALLY DEFERRED)"))
+            await session.commit()
+        if case == "committed":
+            assert await run_with(h, bus) == runner.ParentRunOutcome.EXHAUSTED
+            assert await status(h) == "completed"
+            events = shape(bus)
+            # Each item's committed warning precedes that item's snapshot.
+            assert events == [("activity.created", "warning"), ("job.updated", None)] * 2 + [
+                ("activity.created", "info"), ("job.completed", None)]
+            expected = [f"Item 2: {_LIBRARY_COPY_FAILED}", f"Item 9: {_LIBRARY_COPY_FAILED}"]
+            # Live: the bus payload the UI receives identifies each item.
+            warnings = [e for e in bus.events if e["data"].get("level") == "warning"]
+            assert [w["data"]["message"] for w in warnings] == expected
+            assert await warning_rows(h) == [
+                ("parent", expected[0], {"child_id": "child-2"}),
+                ("parent", expected[1], {"child_id": "child-9"})]
+            async with h.sessions() as session:
+                files = (await session.scalars(select(MediaFile.storage_type))).all()
+                # History (job activity endpoint) and SSE replay read paths.
+                history = await activity.list_events_for_job(session, "parent")
+                replay = await activity.list_events_after(session, 0)
+            assert files == ["plex_music", "plex_music"]
+            for rows in (history, replay):
+                assert [r.message for r in rows if r.level == "warning"] == expected
+            assert [w["id"] for w in warnings] == [
+                r.id for r in history if r.level == "warning"]
+            assert all(str(tmp_path) not in m and "/" not in m for m in expected)
+        else:
+            with pytest.raises(JobError) as caught:
+                await run_with(h, bus)
+            assert caught.value.code == JobErrorCode.INTERNAL_ERROR
+            assert bus.events == [] and await warning_rows(h) == []
+            async with h.sessions() as session:
+                row = await session.get(JobItem, "child-2")
+                item = await session.get(LibraryItem, "child-2")
+            assert row is not None and row.status == "finalizing" and item is None
+        assert len(os.listdir(music)) == (2 if case == "committed" else 1)
         assert not h.processes
     finally:
         await h.engine.dispose()

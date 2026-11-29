@@ -1680,3 +1680,65 @@ class TestLibraryCopyCatalog:
         assert calls == []
         assert _row_count(settings, "library_items") == 0
         assert _row_count(settings, "media_files") == 0
+
+    def test_cancellation_drains_held_copy_verification_then_rolls_back(
+        self,
+        app_factory: Any,
+        settings: Settings,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        plex_root, plex_file, copy_file = self._layout(app_factory, settings)
+        storage = self._storage(settings, plex_root)
+        real_verify = StorageService.verify_media_file
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def held(
+            self: StorageService,
+            storage_type: str,
+            path: str,
+            expected_identity: tuple[int, int],
+        ) -> Path:
+            if storage_type != MediaStorageType.APP_LIBRARY.value:
+                return real_verify(self, storage_type, path, expected_identity)
+            entered.set()
+            try:
+                assert release.wait(5), "test did not release the copy verification"
+                return real_verify(self, storage_type, path, expected_identity)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(StorageService, "verify_media_file", held)
+        engine, session_factory = create_engine_and_sessionmaker(
+            f"sqlite+aiosqlite:///{settings.state_dir / 'downloader.db'}"
+        )
+
+        async def main() -> None:
+            item, primary, copy = self._rows()
+            async with session_factory() as session:
+                task = asyncio.create_task(stage_media_catalog_reference(
+                    session, storage, item, primary,
+                    placement_identity=_identity(plex_file),
+                    library_copy=LibraryCopyCatalogInput(copy, _identity(copy_file)),
+                ))
+                assert await asyncio.to_thread(entered.wait, 5)
+                for _ in range(3):
+                    task.cancel()
+                    for _ in range(3):
+                        await asyncio.sleep(0)  # Loop turns only, no timing.
+                    # The worker still runs: cancellation is not propagated yet.
+                    assert not task.done() and not finished.is_set()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+                # Propagated only after the worker itself completed.
+                assert finished.is_set()
+                await session.rollback()
+
+        try:
+            asyncio.run(main())
+        finally:
+            release.set()
+            asyncio.run(engine.dispose())
+
+        assert _row_count(settings, "library_items") == 0
+        assert _row_count(settings, "media_files") == 0

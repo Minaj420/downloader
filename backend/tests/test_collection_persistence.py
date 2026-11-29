@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import threading
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from app.services import collection_persistence as persistence
 from app.services.conversion_plan import ConversionPlan
 from app.services.library_service import LibraryService
 from app.services.storage_service import (
+    LibraryCopyFailed,
     MediaFileMissingError,
     PlacementResult,
     PreparedMediaFile,
@@ -43,7 +45,7 @@ async def placed(tmp_path: Path) -> tuple[StorageService, PlacementResult]:
 
 
 async def complete(session: Any, storage: StorageService, placement: PlacementResult,
-                   **overrides: Any) -> bool:
+                   **overrides: Any) -> persistence.ChildCompletion | None:
     args: dict[str, Any] = dict(job_id="parent", owner_id="owner", child_id="child-2",
                                 selected=SELECTED, placement=placement, duration_seconds=12.5)
     args.update(overrides)
@@ -810,5 +812,200 @@ def test_delete_file_lock_winner_makes_completion_reverify_and_rollback(
                 assert await session.scalar(select(func.count()).select_from(MediaFile)) == 0
         finally:
             release.set()
+            await engine.dispose()
+    asyncio.run(scenario())
+
+
+# --- M7-LibraryCopyCollection: opt-in extra App Library copy ---------------------------
+
+
+async def plex_placed(tmp_path: Path, *, copy: bool = True,
+                      ) -> tuple[StorageService, PlacementResult]:
+    """A real Plex Music primary (plus the storage-made App Library copy)."""
+    music = tmp_path / "plex-music"
+    music.mkdir()
+    storage = StorageService(tmp_path / "staging", tmp_path / "library",
+                             plex_music_root=music)
+    storage.ensure_layout()
+    storage.initialize_delete_roots()
+    source = tmp_path / "source.opus"
+    source.write_bytes(b"media bytes")
+    result = await storage.place_final(source, media_kind="audio", title="Track",
+                                       destination="plex_music", library_copy=copy)
+    return storage, result
+
+
+@pytest.mark.parametrize("case,won,copies", [
+    ("proof", True, 2),
+    ("copy_failed", True, 1),
+    ("no_marker_proof", True, 2),
+    ("no_opt_in", False, 0),
+    ("no_proof", False, 0),
+    ("app_library_parent", False, 0),
+    ("other_plex_parent", False, 0),
+    ("terminal_parent", False, 0),
+    ("owner", False, 0),
+    ("child_status", False, 0),
+])
+def test_published_completion_bypasses_marker_only_with_proof_and_durable_opt_in(
+    tmp_path: Path, case: str, won: bool, copies: int,
+) -> None:
+    async def scenario() -> None:
+        engine, sessions = factory(tmp_path)
+        storage, placement = await plex_placed(tmp_path, copy=case != "no_proof")
+        if case == "copy_failed":
+            placement = dataclasses.replace(
+                placement, library_copy=LibraryCopyFailed("write_failed"))
+        destination = {"app_library_parent": "app_library",
+                       "other_plex_parent": "plex_video"}.get(case, "plex_music")
+        try:
+            async with sessions() as session:
+                await jobs.stage_collection_job(session, parent(
+                    status="analyzing", destination=destination,
+                    library_copy_requested=case != "no_opt_in",
+                ), [child(1, status="failed", error_code="network_error"),
+                    child(2, status="downloading" if case == "child_status" else "finalizing"),
+                    child(9)], owner_id="owner")
+                await session.commit()
+            if case != "no_marker_proof":
+                async with sessions() as session:
+                    assert await request(session) == REQUEST_STAGED
+                    if case == "terminal_parent":
+                        await session.execute(update(DownloadJob).values(status="cancelled"))
+                    await session.commit()
+            async with sessions() as observer:
+                before = await snapshot(observer)
+            async with sessions() as session:
+                result = await complete(session, storage, placement,
+                                        owner_id="other" if case == "owner" else "owner")
+                assert bool(result) is won
+                if won:
+                    assert result is not None
+                    assert result.library_copy_failed is (case == "copy_failed")
+                await session.commit()
+            async with sessions() as observer:
+                after = await snapshot(observer)
+            if not won:
+                assert after == before
+                return
+            # One logical item; the copy is a second media_files row of it.
+            assert [r["id"] for r in after["library_items"]] == ["child-2"]
+            rows = sorted((r["storage_type"], r["library_item_id"])
+                          for r in after["media_files"])
+            assert rows == sorted([("plex_music", "child-2"),
+                                   ("app_library", "child-2")][:copies])
+            # Siblings, marker and the parent's non-terminal status are untouched.
+            assert after["job_items"][0] == before["job_items"][0]
+            assert after["job_items"][2] == before["job_items"][2]
+            assert after["job_items"][1]["status"] == "completed"
+            record = after["download_jobs"][0]
+            assert record["collection_cancel_requested_at"] == (
+                before["download_jobs"][0]["collection_cancel_requested_at"])
+            assert (record["status"], record["completed_items"], record["failed_items"],
+                    record["total_items"]) == ("analyzing", 1, 1, 3)
+            assert after["activity_events"] == before["activity_events"]
+        finally:
+            await engine.dispose()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("operation", ["claim", "forward", "progress", "legacy_completion"])
+def test_opt_in_parent_marker_still_blocks_every_other_cas(
+    tmp_path: Path, operation: str,
+) -> None:
+    async def scenario() -> None:
+        engine, sessions = factory(tmp_path)
+        storage, placement = await plex_placed(tmp_path, copy=False)
+        status = {"claim": "queued", "forward": "analyzing", "progress": "downloading",
+                  "legacy_completion": "finalizing"}[operation]
+        try:
+            async with sessions() as session:
+                await jobs.stage_collection_job(session, parent(
+                    status="queued" if operation == "claim" else "analyzing",
+                    destination="plex_music", library_copy_requested=True,
+                ), [child(2, status=status)], owner_id="owner")
+                await session.commit()
+            async with sessions() as session:
+                assert await request(session) == REQUEST_STAGED
+                await session.commit()
+                facts = await snapshot(session)
+            async with sessions() as session:
+                if operation == "claim":
+                    assert not await jobs.stage_collection_claim(session, "parent", "owner")
+                elif operation == "forward":
+                    assert not await persistence.stage_child_transition(
+                        session, job_id="parent", owner_id="owner", child_id="child-2",
+                        expected_status=JobStatus.ANALYZING, status=JobStatus.DOWNLOADING)
+                elif operation == "progress":
+                    assert not await persistence.stage_child_progress(
+                        session, job_id="parent", owner_id="owner", child_id="child-2",
+                        progress_percent=50)
+                else:
+                    # Opt-in alone (no copy outcome from this placement) is no proof.
+                    assert placement.library_copy is None
+                    assert not await complete(session, storage, placement)
+                await session.commit()
+            async with sessions() as observer:
+                assert await snapshot(observer) == facts
+        finally:
+            await engine.dispose()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["copy_verify", "primary_verify", "copy_insert"])
+def test_published_completion_copy_failures_keep_primary_or_roll_back_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    async def scenario() -> None:
+        engine, sessions = factory(tmp_path)
+        storage, placement = await plex_placed(tmp_path)
+        real_verify = storage.verify_media_file
+
+        def verify(storage_type: str, *args: Any) -> Any:
+            if failure == "copy_verify" and storage_type == "app_library":
+                raise MediaFileMissingError("copy vanished")
+            if failure == "primary_verify" and storage_type == "plex_music":
+                raise MediaFileMissingError("primary vanished")
+            return real_verify(storage_type, *args)
+
+        monkeypatch.setattr(storage, "verify_media_file", verify)
+        try:
+            async with sessions() as session:
+                await jobs.stage_collection_job(session, parent(
+                    status="analyzing", destination="plex_music", library_copy_requested=True,
+                ), [child(2, status="finalizing")], owner_id="owner")
+                await session.commit()
+            async with sessions() as session:
+                assert await request(session) == REQUEST_STAGED
+                await session.commit()
+            async with sessions() as observer:
+                before = await snapshot(observer)
+            def fail_copy(mapper: Any, connection: Any, target: MediaFile) -> None:
+                if target.storage_type == "app_library":
+                    raise RuntimeError("copy row insert failed")
+
+            if failure == "copy_insert":
+                event.listen(MediaFile, "before_insert", fail_copy)
+            try:
+                async with sessions() as session:
+                    if failure == "copy_verify":
+                        result = await complete(session, storage, placement)
+                        assert result is not None and result.library_copy_failed
+                        await session.commit()
+                    else:
+                        with pytest.raises((MediaFileMissingError, RuntimeError)):
+                            await complete(session, storage, placement)
+                        await session.rollback()
+            finally:
+                if failure == "copy_insert":
+                    event.remove(MediaFile, "before_insert", fail_copy)
+            async with sessions() as observer:
+                after = await snapshot(observer)
+            if failure == "copy_verify":
+                assert [r["storage_type"] for r in after["media_files"]] == ["plex_music"]
+                assert after["job_items"][0]["status"] == "completed"
+            else:
+                assert after == before
+        finally:
             await engine.dispose()
     asyncio.run(scenario())

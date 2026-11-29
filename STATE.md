@@ -1,5 +1,4 @@
-# Durum
-Devam özeti; iş akışı `docs/WORKFLOW.md`.
+# Durum — iş akışı: `docs/WORKFLOW.md`
 ## Şu an
 - Mod: Normal, lead OpenCode; bekleyen Claude-only GPT review'u yok.
 - Lead/reviewer/implementer tanımı GPT‑6.2 Sol (implementer pasif); Luna/Claude değişmedi. ARCH-A tamam: smoke/kapanış STATE'te; ARCH bayat durumları güncellenir, karar çatışmasında durulur.
@@ -13,7 +12,8 @@ Devam özeti; iş akışı `docs/WORKFLOW.md`.
 - M6-Q20 kapandı: Compose seçici/Ses PASS, Shorts 4/4, 1080×1920 doğrulandı; tavan dışı yedek otomatik PASS, uygun canlı kaynak yok, kullanıcı kapanışı onayladı. Katalog eşleşmesi (§16) gerekirse önce koleksiyonlarda.
 - Q3 `main`'de; deneysel dal M7'yi engellemiyor. Compose Q3 UI PASS: 18/20 önizleme, varsayılan ve iptaller dahil silme, restart sonrası eski önizleme reddi, Library katalog kaydı; düğme geometrisi ve oynatma denenmedi.
 - M7-StartupProbe kapandı (28 Kasım macOS Compose smoke PASS). M7-S1 hedefli kontroller ve review temiz.
-- M7-S1: Fedora Compose 3/3 PASS. M7-PlexDownload: homelab Compose 4/4 PASS; Plex taraması bekliyor. 0009 kullanıcı Compose 3/3 PASS: geçiş, eski kayıtlar, restart. M7 ek kopya depolama/katalog ve tekil indirme hazır, kullanıcıya açık değil; sırada koleksiyon/iptal ve Activity bağlantısı, sonra API (Retry/recovery tercih testi), arayüz ve güvenli silme. Doğrulanamayan ek kopya kataloglanmaz, diskte kalabilir.
+- M7-S1: Fedora Compose 3/3 PASS. M7-PlexDownload: homelab Compose 4/4 PASS; Plex taraması bekliyor. 0009 kullanıcı Compose 3/3 PASS. Tekil ek kopya hazır, API kapalı; doğrulanamayan kopya diskte kalabilir.
+- M7-LibraryCopyCollection: koleksiyon, iptal ve Activity hazır; API kapalı. İstisna kapandı: kapanış iki doğrulamayı da bekler. 510 hedefli test/review PASS; eski katalog testi zaman aşımına dayanıyor (should-fix). Sırada API ve Retry/recovery tercih testi.
 - M7 sonrası v0.1: M6.7 yeni ses parçalarına gömülü kaynak görseli (ARCH §59); henüz başlanmadı.
 - M6.5-T2/T3 Fedora Compose PASS (Mutagen 1.48.1, MP3 etiket ve WAV); T3 hedefli 791 test/Ruff/mypy ve review PASS.
 - M6.5 metin etiketi Compose PASS: Opus/MP3 etiket 2/2, MP3 oynatma, WAV 2/2 uyarısız, Shorts 2/2 oynatma/sıra, ses iptal 1/2 → Retry 2/2 kopyasız. ARCH §14 probe başlığı notu should-fix.
