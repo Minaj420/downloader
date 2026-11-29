@@ -67,6 +67,40 @@ class PlacementResult:
     # Catalog storage type of the root the file was published under; with
     # ``relative_path`` it is the ``media_files`` mapping of this copy.
     storage_type: str = MediaStorageType.APP_LIBRARY.value
+    # Outcome of the opt-in extra App Library copy after a successful Plex
+    # publication (PRODUCT_SPEC.md §11, ARCHITECTURE.md §35); ``None`` when
+    # no extra copy was requested. Never set for a failed primary.
+    library_copy: "LibraryCopyOutcome | None" = None
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryCopyPlaced:
+    """The extra App Library copy was published as its own inode.
+
+    ``placement`` carries the copy's own ``app_library`` catalog mapping,
+    size and identity, verified no-follow at its target after the link.
+    """
+
+    placement: PlacementResult
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryCopyFailed:
+    """The extra App Library copy is not present (sanitized, path-free).
+
+    ``reason`` is one fixed token: ``destination_unavailable`` (App Library
+    media directory could not be opened/verified), ``write_failed`` (the
+    temporary copy could not be created or written), ``no_free_name``
+    (every candidate name was occupied) or ``publish_failed`` (a
+    verification around the atomic link failed). A visible name that failed
+    its post-link verification is left in place, never auto-deleted, and is
+    not reported as present.
+    """
+
+    reason: str
+
+
+LibraryCopyOutcome = LibraryCopyPlaced | LibraryCopyFailed
 
 
 class PlacementCancelled(Exception):
@@ -120,6 +154,15 @@ class StorageDeleteFailedError(Exception):
 
 class MediaFileTargetChangedError(Exception):
     """The final entry changed between preparation and deletion."""
+
+
+# Expected storage failures of the optional App Library copy; they are
+# contained as ``LibraryCopyFailed``. Anything else (BaseException,
+# programming errors) propagates unchanged.
+_LIBRARY_COPY_ERRORS: tuple[type[Exception], ...] = (
+    OSError, StorageTargetError, StoragePathError, StorageDeleteFailedError,
+    MediaFileTargetChangedError,
+)
 
 
 class StagingRootVerificationError(Exception):
@@ -716,6 +759,14 @@ class StorageService:
             )
 
     @staticmethod
+    def _validate_library_copy(library_copy: bool, destination: str) -> None:
+        """Refuse the extra App Library copy unless the primary is Plex (§11)."""
+        if not isinstance(library_copy, bool):
+            raise TypeError(f"library_copy must be a bool: {library_copy!r}")
+        if library_copy and destination not in PLEX_DESTINATION_MEDIA_KINDS:
+            raise StorageTargetError("extra App Library copy requires a Plex destination")
+
+    @staticmethod
     def _candidate_names(
         media_kind: str,
         title: str,
@@ -752,6 +803,7 @@ class StorageService:
         staging_key: str | None = None,
         source_identity: tuple[int, int] | None = None,
         destination: str = MediaStorageType.APP_LIBRARY.value,
+        library_copy: bool = False,
     ) -> PlacementResult:
         """Move finalized media off the event loop without overwriting a target.
 
@@ -787,6 +839,11 @@ class StorageService:
         external cancellation signal: the cancel side sets its event while
         holding the same guard, so either cancellation is observed before the
         file becomes visible or the publish has already happened.
+
+        ``library_copy`` (opt-in, default off) additionally writes an
+        independent App Library copy after a successful Plex publication;
+        see ``_copy_to_library``. The outcome is ``result.library_copy``.
+        With an App Library primary it is refused before any I/O.
         """
         if staging_key is not None:
             staging_key = self._validated_job_id(staging_key)
@@ -794,6 +851,7 @@ class StorageService:
             raise ValueError("source_identity requires staging_key")
         self._validate_video_short_edge(video_short_edge, media_kind)
         self._validate_destination(destination, media_kind)
+        self._validate_library_copy(library_copy, destination)
         extension = source.suffix.lstrip(".") or "bin"
         names = self._candidate_names(
             media_kind, title, extension, video_short_edge=video_short_edge
@@ -809,6 +867,7 @@ class StorageService:
                 publish_guard,
                 source_identity,
                 destination,
+                library_copy=library_copy,
             )
         )
         # Once finalization starts, let its atomic publish finish so callers can
@@ -834,12 +893,14 @@ class StorageService:
         video_short_edge: int | None = None,
         source_identity: tuple[int, int] | None = None,
         destination: str = MediaStorageType.APP_LIBRARY.value,
+        library_copy: bool = False,
     ) -> PlacementResult:
         """Place only a regular output owned by the backend child's staging key.
 
         ``destination`` follows the same rules as ``place_final``: App Library
         or a Plex root accepting ``media_kind``, published flat under the
-        startup-verified root with no fallback.
+        startup-verified root with no fallback. ``library_copy`` is the same
+        opt-in extra App Library copy as in ``place_final``.
 
         ``source_order`` (video only) is the persisted collection position;
         it prefixes the filename as ``NN - Title.ext`` with at least two
@@ -882,12 +943,14 @@ class StorageService:
                 raise ValueError(f"source_order is only for video: {media_kind!r}")
         self._validate_video_short_edge(video_short_edge, media_kind)
         self._validate_destination(destination, media_kind)
+        self._validate_library_copy(library_copy, destination)
         operation = asyncio.create_task(asyncio.to_thread(
             self._place_child_final_sync,
             child_staging_key, adapter_output_path, media_kind, title,
             cancel_requested or (lambda: False), publish_guard,
             source_order=source_order, video_short_edge=video_short_edge,
             source_identity=source_identity, destination=destination,
+            library_copy=library_copy,
         ))
         while True:
             try:
@@ -1321,6 +1384,9 @@ class StorageService:
             identity = (created.st_dev, created.st_ino)
             on_created(name, identity)
             with os.fdopen(os.dup(source._pinned_fd), "rb") as original:
+                # A dup shares the file offset: an earlier copy from the same
+                # pin (primary before the extra copy) must not truncate this one.
+                original.seek(0)
                 shutil.copyfileobj(original, copied)
             copied.flush()
             if os.fstat(copied.fileno()).st_size != os.fstat(source._pinned_fd).st_size:
@@ -1481,6 +1547,7 @@ class StorageService:
         video_short_edge: int | None = None,
         source_identity: tuple[int, int] | None = None,
         destination: str = MediaStorageType.APP_LIBRARY.value,
+        library_copy: bool = False,
     ) -> PlacementResult:
         source = self._prepare_child_output(key, output)
         try:
@@ -1494,10 +1561,13 @@ class StorageService:
                 source_order=source_order, video_short_edge=video_short_edge,
             )
             # Always copy from the pinned fd (no portable fd hard link).
-            return self._publish_pinned(
+            result = self._publish_pinned(
                 source, media_kind, names, cancel_requested, publish_guard,
                 allow_link=False, destination=destination,
             )
+            if library_copy:
+                result.library_copy = self._copy_to_library(source, media_kind, names)
+            return result
         finally:
             source.close()
 
@@ -1511,6 +1581,8 @@ class StorageService:
         publish_guard: AbstractContextManager[Any] | None = None,
         source_identity: tuple[int, int] | None = None,
         destination: str = MediaStorageType.APP_LIBRARY.value,
+        *,
+        library_copy: bool = False,
     ) -> PlacementResult:
         source = (
             self._pin_unowned_source(source_path) if staging_key is None
@@ -1522,12 +1594,112 @@ class StorageService:
                 raise MediaFileTargetChangedError(str(source_path))
             # Same filesystem: link the verified source inode; EXDEV: one copy
             # from the pinned descriptor.
-            return self._publish_pinned(
+            result = self._publish_pinned(
                 source, media_kind, names, cancel_requested, publish_guard,
                 allow_link=True, destination=destination,
             )
+            if library_copy:
+                result.library_copy = self._copy_to_library(source, media_kind, names)
+            return result
         finally:
             source.close()
+
+    def _copy_to_library(
+        self, source: PreparedMediaFile, media_kind: str, names: Sequence[str],
+    ) -> LibraryCopyOutcome:
+        """Optional extra App Library copy after a successful Plex publication.
+
+        Runs only after the primary returned, still inside the same worker
+        and before the pin is closed. Bytes are copied from the still-pinned
+        source descriptor into a fresh ``O_CREAT | O_EXCL | O_NOFOLLOW``
+        temp under the verified ``media_kind`` directory
+        (``_open_publish_dir``): never a hard link, never a reopen of the
+        published Plex path or of the already unlinked staging entry, so the
+        copy is its own inode and the primary is never touched. Publication
+        uses the same candidate names and atomic no-clobber ``link``
+        (``EEXIST`` advances, an existing entry is never overwritten).
+
+        The primary already succeeded, so no cancellation request is
+        consulted here and the publish guard is not taken. Expected storage
+        failures (``_LIBRARY_COPY_ERRORS``) are contained as a path-free
+        ``LibraryCopyFailed`` and only the attempt-owned temp is removed;
+        BaseException and programming errors propagate.
+        """
+        try:
+            publish = self._open_publish_dir(media_kind)
+        except _LIBRARY_COPY_ERRORS:
+            return self._library_copy_failed("destination_unavailable")
+        temp: tuple[str, tuple[int, int]] | None = None
+
+        def register(name: str, identity: tuple[int, int]) -> None:
+            nonlocal temp
+            temp = (name, identity)
+
+        try:
+            try:
+                publish.verify()
+                expected = self._copy_source_to_temp(source, publish, names[0], register)
+                size = os.fstat(source._pinned_fd).st_size
+            except _LIBRARY_COPY_ERRORS:
+                return self._library_copy_failed("write_failed")
+            assert temp is not None
+            try:
+                published = self._link_copy_first_free(publish, temp[0], expected, names)
+            except FileExistsError:
+                return self._library_copy_failed("no_free_name")
+            except _LIBRARY_COPY_ERRORS:
+                return self._library_copy_failed("publish_failed")
+            return LibraryCopyPlaced(PlacementResult(
+                final_path=publish.path / published,
+                relative_path=f"{media_kind}/{published}",
+                size_bytes=size,
+                identity=expected,
+                storage_type=MediaStorageType.APP_LIBRARY.value,
+            ))
+        finally:
+            if temp is not None:
+                self._cleanup_temp(publish, *temp)
+            publish.close()
+
+    @staticmethod
+    def _library_copy_failed(reason: str) -> LibraryCopyFailed:
+        # Path-free: only the fixed token is logged and returned.
+        logger.warning("Extra App Library copy failed: %s", reason)
+        return LibraryCopyFailed(reason)
+
+    def _link_copy_first_free(
+        self,
+        publish: _PublishDir,
+        temp_name: str,
+        expected: tuple[int, int],
+        names: Sequence[str],
+    ) -> str:
+        """Atomic no-clobber publish of the extra copy's own temp inode.
+
+        Same per-attempt directory replay, temp identity check, ``link`` and
+        no-follow target verification as ``_link_temp_first_free``, minus
+        the cancel gate and the staging source recheck (that entry is
+        already unlinked by the successful primary). Only ``EEXIST``
+        advances; exhaustion raises ``FileExistsError``.
+        """
+        for name in names:
+            publish.verify()
+            if self._entry_identity(temp_name, publish.fd) != expected:
+                raise MediaFileTargetChangedError(temp_name)
+            try:
+                os.link(
+                    temp_name, name, src_dir_fd=publish.fd,
+                    dst_dir_fd=publish.fd, follow_symlinks=False,
+                )
+            except FileExistsError:
+                continue
+            if self._entry_identity(name, publish.fd) != expected:
+                raise MediaFileTargetChangedError(str(publish.path / name))
+            publish.verify()
+            return name
+        raise FileExistsError(
+            errno.EEXIST, f"no free filename among {len(names)} candidates"
+        )
 
     @staticmethod
     def _raise_if_cancelled(cancel_requested: Callable[[], bool]) -> None:

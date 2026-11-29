@@ -10,6 +10,8 @@ from typing import Any, BinaryIO
 import pytest
 
 from app.services.storage_service import (
+    LibraryCopyFailed,
+    LibraryCopyPlaced,
     MediaFileMissingError,
     MediaFileNotRegularError,
     MediaFileTargetChangedError,
@@ -17,6 +19,7 @@ from app.services.storage_service import (
     StagedEditResult,
     StoragePathError,
     StorageService,
+    StorageTargetError,
 )
 from app.utils.filenames import conflict_media_filenames
 
@@ -926,3 +929,232 @@ def test_bound_child_placement_rejects_other_inode_before_copy(
     if change == "replaced" or not keep:
         assert selection.path.read_bytes() == expected
     assert (storage.job_staging_dir("child") / "output.mp4").exists()
+
+
+# --- M7-LibraryCopyStorage: opt-in extra App Library copy (child) ----------------------
+
+
+@pytest.fixture
+def plex_storage(tmp_path: Path) -> StorageService:
+    (tmp_path / "plex-video").mkdir()
+    service = StorageService(
+        tmp_path / "staging", tmp_path / "library", plex_video_root=tmp_path / "plex-video",
+    )
+    service.ensure_layout()
+    service.initialize_delete_roots()
+    return service
+
+
+def place_with_copy(storage: StorageService, source: Path, **kwargs: Any) -> Any:
+    return place(storage, source, destination="plex_video", library_copy=True, **kwargs)
+
+
+def plex_dir(storage: StorageService) -> Path:
+    return storage.library_root.parent / "plex-video"
+
+
+def failing_copy_on_call(
+    monkeypatch: pytest.MonkeyPatch, fail_on: int,
+) -> list[int]:
+    """Make the ``fail_on``-th ``copyfileobj`` write partially and raise ENOSPC."""
+    real_copy = shutil.copyfileobj
+    calls: list[int] = []
+
+    def copy(original: Any, copied: Any) -> None:
+        calls.append(len(calls) + 1)
+        if len(calls) == fail_on:
+            copied.write(b"partial")
+            raise OSError(errno.ENOSPC, "no space left")
+        real_copy(original, copied)
+
+    monkeypatch.setattr(shutil, "copyfileobj", copy)
+    return calls
+
+
+def test_child_default_reports_no_library_copy(plex_storage: StorageService) -> None:
+    result = place(plex_storage, output(plex_storage), destination="plex_video")
+    assert result.library_copy is None
+    assert not list((plex_storage.library_root / "video").iterdir())
+
+
+def test_child_library_copy_refused_for_app_library_primary(storage: StorageService) -> None:
+    source = output(storage)
+    with pytest.raises(StorageTargetError):
+        place(storage, source, library_copy=True)
+    assert source.read_bytes() == b"child content"
+    assert not list((storage.library_root / "video").iterdir())
+
+
+def test_child_library_copy_is_independent_inode_with_same_bytes(
+    plex_storage: StorageService,
+) -> None:
+    source = output(plex_storage)
+    staged = source.stat()
+    result = place_with_copy(plex_storage, source, source_order=3)
+    plex_file = plex_dir(plex_storage) / "03 - Title.mp4"
+    assert (result.storage_type, result.relative_path) == ("plex_video", "03 - Title.mp4")
+    outcome = result.library_copy
+    assert isinstance(outcome, LibraryCopyPlaced)
+    copy = outcome.placement
+    assert (copy.storage_type, copy.relative_path) == ("app_library", "video/03 - Title.mp4")
+    # The extra copy re-reads the pin from offset 0 after the primary copy.
+    assert copy.final_path.read_bytes() == plex_file.read_bytes() == b"child content"
+    placed = copy.final_path.stat()
+    assert copy.identity == (placed.st_dev, placed.st_ino)
+    assert copy.size_bytes == placed.st_size == 13
+    assert len({copy.identity, result.identity, (staged.st_dev, staged.st_ino)}) == 3
+    assert plex_file.stat().st_nlink == 1 and placed.st_nlink == 1
+    assert plex_storage.verify_media_file(
+        "app_library", copy.relative_path, copy.identity,
+    ) == copy.final_path
+    copy.final_path.write_bytes(b"changed")  # never shared with the primary
+    assert plex_file.read_bytes() == b"child content"
+    assert sorted(os.listdir(plex_dir(plex_storage))) == ["03 - Title.mp4"]
+    assert not source.exists()
+    assert_no_temp(plex_storage)
+
+
+def test_child_library_copy_conflict_keeps_existing_and_uses_next_name(
+    plex_storage: StorageService,
+) -> None:
+    existing = plex_storage.library_root / "video" / "Title.mp4"
+    existing.write_bytes(b"user file")
+    before = existing.stat()
+    result = place_with_copy(plex_storage, output(plex_storage))
+    assert result.relative_path == "Title.mp4"
+    assert isinstance(result.library_copy, LibraryCopyPlaced)
+    assert result.library_copy.placement.relative_path == "video/Title (2).mp4"
+    after = existing.stat()
+    assert existing.read_bytes() == b"user file"
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino, before.st_size, before.st_mtime_ns,
+    )
+    assert_no_temp(plex_storage)
+
+
+def test_child_primary_failure_attempts_no_copy(
+    plex_storage: StorageService, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = output(plex_storage)
+    calls = failing_copy_on_call(monkeypatch, fail_on=1)
+    with pytest.raises(OSError, match="no space left"):
+        place_with_copy(plex_storage, source)
+    assert calls == [1]  # the extra copy is never attempted
+    assert os.listdir(plex_dir(plex_storage)) == []
+    assert not list((plex_storage.library_root / "video").iterdir())
+    assert source.read_bytes() == b"child content"
+
+
+def test_child_copy_write_failure_keeps_primary_without_phantom_copy(
+    plex_storage: StorageService, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = output(plex_storage)
+    calls = failing_copy_on_call(monkeypatch, fail_on=2)
+    result = place_with_copy(plex_storage, source)
+    assert calls == [1, 2]
+    assert result.library_copy == LibraryCopyFailed("write_failed")
+    plex_file = plex_dir(plex_storage) / "Title.mp4"
+    assert plex_file.read_bytes() == b"child content"
+    assert result.identity == (plex_file.stat().st_dev, plex_file.stat().st_ino)
+    # The attempt-owned temp is removed; nothing is represented as present.
+    assert not list((plex_storage.library_root / "video").iterdir())
+    assert not source.exists()
+
+
+def test_child_symlinked_library_dir_is_contained(
+    plex_storage: StorageService, tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    media_dir = plex_storage.library_root / "video"
+    media_dir.rmdir()
+    media_dir.symlink_to(outside, target_is_directory=True)
+    result = place_with_copy(plex_storage, output(plex_storage))
+    assert result.library_copy == LibraryCopyFailed("destination_unavailable")
+    assert os.listdir(outside) == []
+    assert (plex_dir(plex_storage) / "Title.mp4").read_bytes() == b"child content"
+
+
+def test_child_unverifiable_visible_copy_is_publish_failed_and_left_in_place(
+    plex_storage: StorageService, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = output(plex_storage)
+    media_dir = plex_storage.library_root / "video"
+    library_dir = (media_dir.stat().st_dev, media_dir.stat().st_ino)
+    real_link, real_stat = os.link, os.stat
+    armed: list[str] = []
+    injected: list[str] = []
+
+    def link(src: Any, dst: Any, **kwargs: Any) -> None:
+        real_link(src, dst, **kwargs)
+        target_dir = os.fstat(kwargs["dst_dir_fd"])
+        if not str(dst).startswith(".") and (
+            target_dir.st_dev, target_dir.st_ino
+        ) == library_dir:
+            armed.append(str(dst))  # the secondary link itself succeeded
+
+    def stat_(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if (
+            armed and not injected and str(path) == armed[0]
+            and kwargs.get("dir_fd") is not None
+            and kwargs.get("follow_symlinks") is False
+        ):
+            injected.append(str(path))
+            raise OSError(errno.EIO, "injected I/O error")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(os, "stat", stat_)
+    result = place_with_copy(plex_storage, source)
+    monkeypatch.undo()
+
+    assert injected == ["Title.mp4"]
+    assert result.library_copy == LibraryCopyFailed("publish_failed")
+    plex_file = plex_dir(plex_storage) / "Title.mp4"
+    assert plex_file.read_bytes() == b"child content"
+    assert result.identity == (plex_file.stat().st_dev, plex_file.stat().st_ino)
+    assert sorted(os.listdir(plex_dir(plex_storage))) == ["Title.mp4"]
+    # The unverified visible name is never unlinked; the owned temp is removed.
+    assert sorted(os.listdir(media_dir)) == ["Title.mp4"]
+    visible = media_dir / "Title.mp4"
+    assert visible.read_bytes() == b"child content"
+    assert (visible.stat().st_dev, visible.stat().st_ino) != result.identity
+    assert not source.exists()
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_child_cancel_before_and_after_plex_publication(
+    plex_storage: StorageService, monkeypatch: pytest.MonkeyPatch, when: str,
+) -> None:
+    source = output(plex_storage)
+    cancelled = threading.Event()
+    if when == "before":
+        cancelled.set()
+    real_link = os.link
+
+    def link(src: Any, dst: Any, **kwargs: Any) -> None:
+        real_link(src, dst, **kwargs)
+        if not str(dst).startswith("."):
+            cancelled.set()  # requested right after the Plex name became visible
+
+    monkeypatch.setattr(os, "link", link)
+    if when == "before":
+        with pytest.raises(PlacementCancelled):
+            place_with_copy(
+                plex_storage, source,
+                cancel_requested=cancelled.is_set, publish_guard=threading.Lock(),
+            )
+        assert os.listdir(plex_dir(plex_storage)) == []
+        assert not list((plex_storage.library_root / "video").iterdir())
+        assert source.read_bytes() == b"child content"
+        return
+    result = place_with_copy(
+        plex_storage, source,
+        cancel_requested=cancelled.is_set, publish_guard=threading.Lock(),
+    )
+    assert cancelled.is_set()
+    assert result.relative_path == "Title.mp4"
+    assert isinstance(result.library_copy, LibraryCopyPlaced)
+    assert result.library_copy.placement.final_path.read_bytes() == b"child content"
+    assert not source.exists()
+    assert_no_temp(plex_storage)

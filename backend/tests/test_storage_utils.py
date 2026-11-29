@@ -15,6 +15,8 @@ import pytest
 
 from app.services.storage_service import (
     DestinationUnavailableError,
+    LibraryCopyFailed,
+    LibraryCopyPlaced,
     MediaFileMissingError,
     MediaFileNotRegularError,
     MediaFileTargetChangedError,
@@ -2485,6 +2487,269 @@ class TestPlexPlacement:
         assert missing.destination_selectable("plex_music") is False
         assert missing.destination_selectable("plex_video") is False  # unconfigured
         assert music.is_dir() and video.is_dir()
+
+    # --- M7-LibraryCopyStorage: opt-in extra App Library copy (single) -----------
+
+    @staticmethod
+    def _place_copy(storage: StorageService, source: Path, **kwargs: Any) -> Any:
+        return asyncio.run(storage.place_final(
+            source, media_kind="audio", title="Song", staging_key="job",
+            destination="plex_music", library_copy=True, **kwargs,
+        ))
+
+    def test_default_placement_reports_no_library_copy(self, tmp_path: Path) -> None:
+        storage, _, _ = self._storage(tmp_path)
+        plex = asyncio.run(storage.place_final(
+            self._staged(storage), media_kind="audio", title="Song", staging_key="job",
+            destination="plex_music",
+        ))
+        library = asyncio.run(storage.place_final(
+            self._staged(storage), media_kind="audio", title="Other", staging_key="job",
+        ))
+        assert plex.library_copy is None and library.library_copy is None
+        assert sorted(os.listdir(tmp_path / "library" / "audio")) == ["Other.m4a"]
+
+    def test_library_copy_refused_for_app_library_primary(self, tmp_path: Path) -> None:
+        storage, _, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+        with pytest.raises(StorageTargetError):
+            asyncio.run(storage.place_final(
+                source, media_kind="audio", title="Song", staging_key="job",
+                library_copy=True,
+            ))
+        assert source.read_text() == "media"
+        assert not list((tmp_path / "library" / "audio").iterdir())
+
+    def test_library_copy_is_independent_inode_with_same_bytes(
+        self, tmp_path: Path
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+        staged = source.stat()
+
+        result = self._place_copy(storage, source)
+
+        plex_file = music / "Song.m4a"
+        # Primary contract unchanged: same-filesystem link of the staged inode.
+        assert (result.storage_type, result.relative_path) == ("plex_music", "Song.m4a")
+        assert result.identity == (staged.st_dev, staged.st_ino)
+        outcome = result.library_copy
+        assert isinstance(outcome, LibraryCopyPlaced)
+        copy = outcome.placement
+        assert (copy.storage_type, copy.relative_path) == ("app_library", "audio/Song.m4a")
+        placed = copy.final_path.stat()
+        assert copy.final_path.read_text() == plex_file.read_text() == "media"
+        assert copy.identity == (placed.st_dev, placed.st_ino) != result.identity
+        assert copy.size_bytes == placed.st_size == 5
+        assert plex_file.stat().st_nlink == 1 and placed.st_nlink == 1
+        assert storage.verify_media_file(
+            "app_library", copy.relative_path, copy.identity
+        ) == copy.final_path
+        copy.final_path.write_text("changed")  # never shared with the primary
+        assert plex_file.read_text() == "media"
+        assert sorted(os.listdir(music)) == ["Song.m4a"]
+        assert sorted(os.listdir(tmp_path / "library" / "audio")) == ["Song.m4a"]
+        assert not source.exists()
+
+    def test_library_copy_conflict_keeps_existing_and_uses_next_name(
+        self, tmp_path: Path
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        existing = tmp_path / "library" / "audio" / "Song.m4a"
+        existing.write_text("user file")
+        before = existing.stat()
+
+        result = self._place_copy(storage, self._staged(storage))
+
+        assert result.relative_path == "Song.m4a"
+        assert isinstance(result.library_copy, LibraryCopyPlaced)
+        assert result.library_copy.placement.relative_path == "audio/Song (2).m4a"
+        after = existing.stat()
+        assert existing.read_text() == "user file"
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_ino, before.st_size, before.st_mtime_ns
+        )
+        assert sorted(os.listdir(tmp_path / "library" / "audio")) == [
+            "Song (2).m4a", "Song.m4a",
+        ]
+
+    def test_primary_failure_attempts_no_library_copy(self, tmp_path: Path) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+        music.rename(tmp_path / "plex-music-old")
+        music.mkdir()
+
+        with pytest.raises(DestinationUnavailableError):
+            self._place_copy(storage, source)
+
+        assert os.listdir(music) == []
+        assert not list((tmp_path / "library" / "audio").iterdir())
+        assert source.read_text() == "media"
+
+    def test_library_copy_write_failure_keeps_primary_without_phantom_copy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+
+        def fail_copy(original: Any, copied: Any) -> None:
+            # Same filesystem: the primary links, so only the extra copy copies.
+            copied.write(b"partial")
+            raise OSError(errno.ENOSPC, "no space left")
+
+        monkeypatch.setattr(shutil, "copyfileobj", fail_copy)
+        result = self._place_copy(storage, source)
+
+        assert result.library_copy == LibraryCopyFailed("write_failed")
+        plex_file = music / "Song.m4a"
+        assert plex_file.read_text() == "media"
+        assert result.identity == (plex_file.stat().st_dev, plex_file.stat().st_ino)
+        assert sorted(os.listdir(music)) == ["Song.m4a"]
+        # The attempt-owned temp is removed; nothing is represented as present.
+        assert not list((tmp_path / "library" / "audio").iterdir())
+        assert not source.exists()
+
+    def test_library_copy_programming_error_is_not_contained(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+
+        def broken(media_kind: str) -> Any:
+            raise TypeError("programming error")
+
+        monkeypatch.setattr(storage, "_open_publish_dir", broken)
+        with pytest.raises(TypeError, match="programming error"):
+            self._place_copy(storage, self._staged(storage))
+        assert sorted(os.listdir(music)) == ["Song.m4a"]  # primary already published
+
+    def test_symlinked_library_dir_is_contained(self, tmp_path: Path) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        media_dir = tmp_path / "library" / "audio"
+        media_dir.rmdir()
+        media_dir.symlink_to(outside, target_is_directory=True)
+
+        result = self._place_copy(storage, self._staged(storage))
+
+        assert result.library_copy == LibraryCopyFailed("destination_unavailable")
+        assert os.listdir(outside) == []
+        assert (music / "Song.m4a").read_text() == "media"
+
+    def test_unverifiable_visible_copy_is_publish_failed_and_left_in_place(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+        staged = source.stat()
+        media_dir = tmp_path / "library" / "audio"
+        library_dir = (media_dir.stat().st_dev, media_dir.stat().st_ino)
+        real_link, real_stat = os.link, os.stat
+        armed: list[str] = []
+        injected: list[str] = []
+
+        def link(src: Any, dst: Any, **kwargs: Any) -> None:
+            real_link(src, dst, **kwargs)
+            target_dir = os.fstat(kwargs["dst_dir_fd"])
+            if not _is_temp(dst) and (
+                target_dir.st_dev, target_dir.st_ino
+            ) == library_dir:
+                armed.append(str(dst))  # the secondary link itself succeeded
+
+        def stat_(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if (
+                armed and not injected and str(path) == armed[0]
+                and kwargs.get("dir_fd") is not None
+                and kwargs.get("follow_symlinks") is False
+            ):
+                injected.append(str(path))
+                raise OSError(errno.EIO, "injected I/O error")
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "link", link)
+        monkeypatch.setattr(os, "stat", stat_)
+        result = self._place_copy(storage, source)
+        monkeypatch.undo()
+
+        assert injected == ["Song.m4a"]
+        assert result.library_copy == LibraryCopyFailed("publish_failed")
+        plex_file = music / "Song.m4a"
+        assert plex_file.read_text() == "media"
+        assert result.identity == (staged.st_dev, staged.st_ino) == (
+            plex_file.stat().st_dev, plex_file.stat().st_ino
+        )
+        assert sorted(os.listdir(music)) == ["Song.m4a"]
+        # The unverified visible name is never unlinked; the owned temp is removed.
+        assert sorted(os.listdir(media_dir)) == ["Song.m4a"]
+        visible = media_dir / "Song.m4a"
+        assert visible.read_text() == "media"
+        assert (visible.stat().st_dev, visible.stat().st_ino) != result.identity
+        assert not source.exists()
+
+    def test_plex_alias_overlapping_library_media_dir_never_overwrites(
+        self, tmp_path: Path
+    ) -> None:
+        library = tmp_path / "library"
+        alias = tmp_path / "plex-music"
+        library.joinpath("audio").mkdir(parents=True)
+        alias.symlink_to(library / "audio", target_is_directory=True)
+        storage = StorageService(tmp_path / "staging", library, plex_music_root=alias)
+        storage.ensure_layout()
+        storage.initialize_delete_roots()
+        source = self._staged(storage)
+
+        result = self._place_copy(storage, source)
+
+        assert (result.storage_type, result.relative_path) == ("plex_music", "Song.m4a")
+        outcome = result.library_copy
+        assert isinstance(outcome, LibraryCopyPlaced)
+        copy = outcome.placement
+        # Same physical directory: the copy takes the next free name, never
+        # the Plex name, and is its own inode.
+        assert copy.relative_path == "audio/Song (2).m4a"
+        assert sorted(os.listdir(library / "audio")) == ["Song (2).m4a", "Song.m4a"]
+        plex_file, copy_file = library / "audio" / "Song.m4a", library / "audio" / "Song (2).m4a"
+        assert plex_file.read_text() == copy_file.read_text() == "media"
+        assert result.identity == (plex_file.stat().st_dev, plex_file.stat().st_ino)
+        assert copy.identity == (copy_file.stat().st_dev, copy_file.stat().st_ino)
+        assert copy.identity != result.identity
+        assert plex_file.stat().st_nlink == 1 and copy_file.stat().st_nlink == 1
+        assert not source.exists()
+
+    @pytest.mark.parametrize("when", ["before", "after"])
+    def test_cancel_before_and_after_plex_publication(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+    ) -> None:
+        storage, music, _ = self._storage(tmp_path)
+        source = self._staged(storage)
+        cancelled = threading.Event()
+        if when == "before":
+            cancelled.set()
+        real_link = os.link
+
+        def link(src: Any, dst: Any, **kwargs: Any) -> None:
+            real_link(src, dst, **kwargs)
+            if not _is_temp(dst):
+                cancelled.set()  # requested right after the Plex name became visible
+
+        monkeypatch.setattr(os, "link", link)
+        kwargs: dict[str, Any] = {
+            "cancel_requested": cancelled.is_set, "publish_guard": threading.Lock(),
+        }
+        if when == "before":
+            with pytest.raises(PlacementCancelled):
+                self._place_copy(storage, source, **kwargs)
+            assert os.listdir(music) == []
+            assert not list((tmp_path / "library" / "audio").iterdir())
+            assert source.read_text() == "media"
+            return
+        result = self._place_copy(storage, source, **kwargs)
+        assert cancelled.is_set()
+        assert (music / "Song.m4a").read_text() == "media"
+        assert isinstance(result.library_copy, LibraryCopyPlaced)
+        assert result.library_copy.placement.final_path.read_text() == "media"
+        assert sorted(os.listdir(tmp_path / "library" / "audio")) == ["Song.m4a"]
+        assert not source.exists()
 
 
 def _is_temp(name: Any) -> bool:
