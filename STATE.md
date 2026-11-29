@@ -1,5 +1,4 @@
 # Durum
-
 Devam özeti; iş akışı `docs/WORKFLOW.md`.
 ## Şu an
 - Mod: Normal, lead OpenCode; bekleyen Claude-only GPT review'u yok.
@@ -8,6 +7,7 @@ Devam özeti; iş akışı `docs/WORKFLOW.md`.
 - M6.5 kapandı: metin etiketi, sunum UI ve temel hata metinleri; bu kapsamda plansız v0.1 zorunluluğu yok.
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
 ## Sıradaki iş
+- GitHub sayfası: README/smoke güncellemesi yerelde hazır, push yapılmadı. Bir sonraki oturumda About açıklaması ve konularına dön; yeni talimata kadar Opus kullanma.
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.
 - M6-Q20 kapandı: Compose seçici/Ses PASS, Shorts 4/4, 1080×1920 doğrulandı; tavan dışı yedek otomatik PASS, uygun canlı kaynak yok, kullanıcı kapanışı onayladı. Katalog eşleşmesi (§16) gerekirse önce koleksiyonlarda.
