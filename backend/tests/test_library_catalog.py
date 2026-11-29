@@ -28,7 +28,12 @@ from app.domain.library import DeleteMediaFileOutcome, MediaStorageType
 from app.models.library import LibraryItem, MediaFile
 from app.repositories import jobs as job_repo
 from app.repositories import library as library_repo
-from app.services.library_service import LibraryService, stage_media_catalog_reference
+from app.services.library_service import (
+    LibraryCopyCatalogInput,
+    LibraryCopyCatalogOutcome,
+    LibraryService,
+    stage_media_catalog_reference,
+)
 from app.services.storage_service import (
     MediaFileMissingError,
     MediaFileTargetChangedError,
@@ -1187,5 +1192,491 @@ class TestConcurrentDeleteWriteProtocol:
             asyncio.run(engine.dispose())
 
         assert media_file.read_text() == "replacement media"
+        assert _row_count(settings, "library_items") == 0
+        assert _row_count(settings, "media_files") == 0
+
+
+COPY_ITEM_ID = "c" * 32
+
+
+def _identity(path: Path) -> tuple[int, int]:
+    path_stat = path.stat()
+    return (path_stat.st_dev, path_stat.st_ino)
+
+
+class TestLibraryCopyCatalog:
+    """M7-LibraryCopyCatalog: optional App Library copy row (§11, §35).
+
+    One logical item gets a Plex primary row plus, only when its own
+    placement still verifies under the held write lock, an App Library
+    copy row; a failed optional copy never leaves a phantom row and never
+    blocks the primary.
+    """
+
+    @staticmethod
+    def _layout(app_factory: Any, settings: Settings) -> tuple[Path, Path, Path]:
+        plex_root = settings.library_dir.parent / "plex-music"
+        plex_root.mkdir()
+        with app_factory():
+            pass
+        plex_file = plex_root / "Song.m4a"
+        plex_file.write_text("plex media")
+        copy_file = settings.library_dir / "audio" / "Song.m4a"
+        copy_file.parent.mkdir(parents=True, exist_ok=True)
+        copy_file.write_text("copy media")
+        return plex_root, plex_file, copy_file
+
+    @staticmethod
+    def _storage(settings: Settings, plex_root: Path) -> StorageService:
+        storage = StorageService(
+            settings.staging_dir, settings.library_dir, plex_music_root=plex_root
+        )
+        storage.initialize_delete_roots()
+        return storage
+
+    @staticmethod
+    def _rows(
+        *,
+        copy_item_id: str = COPY_ITEM_ID,
+        primary_type: str = MediaStorageType.PLEX_MUSIC.value,
+        copy_type: str = MediaStorageType.APP_LIBRARY.value,
+    ) -> tuple[LibraryItem, MediaFile, MediaFile]:
+        now = datetime.now(UTC)
+        item = LibraryItem(
+            id=COPY_ITEM_ID,
+            owner_id="local",
+            job_id="p" * 32,
+            source_url=YOUTUBE_URL,
+            media_type="audio",
+            title="Song",
+            created_at=now,
+        )
+        primary = MediaFile(
+            library_item_id=COPY_ITEM_ID,
+            storage_type=primary_type,
+            path="Song.m4a",
+            size_bytes=len(b"plex media"),
+            created_at=now,
+        )
+        copy = MediaFile(
+            library_item_id=copy_item_id,
+            storage_type=copy_type,
+            path="audio/Song.m4a",
+            size_bytes=len(b"copy media"),
+            created_at=now,
+        )
+        return item, primary, copy
+
+    @staticmethod
+    def _spy_verify(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        calls: list[str] = []
+        real_verify = StorageService.verify_media_file
+
+        def spy(
+            self: StorageService,
+            storage_type: str,
+            path: str,
+            expected_identity: tuple[int, int],
+        ) -> Path:
+            calls.append(storage_type)
+            return real_verify(self, storage_type, path, expected_identity)
+
+        monkeypatch.setattr(StorageService, "verify_media_file", spy)
+        return calls
+
+    @staticmethod
+    def _media_rows(settings: Settings) -> list[tuple[str, str, str]]:
+        with _connect(settings) as connection:
+            return [
+                (row[0], row[1], row[2])
+                for row in connection.execute(
+                    "SELECT library_item_id, storage_type, path FROM media_files "
+                    "ORDER BY id"
+                )
+            ]
+
+    def test_default_call_is_primary_only(
+        self, app_factory: Any, settings: Settings
+    ) -> None:
+        plex_root, plex_file, _copy_file = self._layout(app_factory, settings)
+        storage = self._storage(settings, plex_root)
+        engine, session_factory = create_engine_and_sessionmaker(
+            f"sqlite+aiosqlite:///{settings.state_dir / 'downloader.db'}"
+        )
+
+        async def main() -> LibraryCopyCatalogOutcome:
+            item, primary, _copy = self._rows()
+            async with session_factory() as session:
+                outcome = await stage_media_catalog_reference(
+                    session, storage, item, primary,
+                    placement_identity=_identity(plex_file),
+                )
+                await session.commit()
+            return outcome
+
+        try:
+            outcome = asyncio.run(main())
+        finally:
+            asyncio.run(engine.dispose())
+
+        assert outcome is LibraryCopyCatalogOutcome.NOT_REQUESTED
+        assert self._media_rows(settings) == [
+            (COPY_ITEM_ID, "plex_music", "Song.m4a")
+        ]
+
+    def test_verified_copy_adds_second_row_to_same_item(
+        self,
+        app_factory: Any,
+        settings: Settings,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        plex_root, plex_file, copy_file = self._layout(app_factory, settings)
+        storage = self._storage(settings, plex_root)
+        calls = self._spy_verify(monkeypatch)
+        engine, session_factory = create_engine_and_sessionmaker(
+            f"sqlite+aiosqlite:///{settings.state_dir / 'downloader.db'}"
+        )
+
+        async def main() -> LibraryCopyCatalogOutcome:
+            item, primary, copy = self._rows()
+            async with session_factory() as session:
+                outcome = await stage_media_catalog_reference(
+                    session, storage, item, primary,
+                    placement_identity=_identity(plex_file),
+                    library_copy=LibraryCopyCatalogInput(
+                        copy, _identity(copy_file)
+                    ),
+                )
+                await session.commit()
+            return outcome
+
+        try:
+            outcome = asyncio.run(main())
+        finally:
+            asyncio.run(engine.dispose())
+
+        assert outcome is LibraryCopyCatalogOutcome.STAGED
+        # Primary verified first, then the optional copy.
+        assert calls == ["plex_music", "app_library"]
+        assert _row_count(settings, "library_items") == 1
+        assert self._media_rows(settings) == [
+            (COPY_ITEM_ID, "plex_music", "Song.m4a"),
+            (COPY_ITEM_ID, "app_library", "audio/Song.m4a"),
+        ]
+
+    @pytest.mark.parametrize("damage, expected", [
+        ("missing", LibraryCopyCatalogOutcome.MISSING),
+        ("changed", LibraryCopyCatalogOutcome.CHANGED),
+        ("not_regular", LibraryCopyCatalogOutcome.NOT_REGULAR),
+    ])
+    def test_failed_copy_stages_no_row_and_primary_commits(
+        self,
+        app_factory: Any,
+        settings: Settings,
+        damage: str,
+        expected: LibraryCopyCatalogOutcome,
+    ) -> None:
+        plex_root, plex_file, copy_file = self._layout(app_factory, settings)
+        storage = self._storage(settings, plex_root)
+        copy_identity = _identity(copy_file)
+        if damage == "changed":
+            # Keep the original inode alive (moved aside) so the
+            # replacement is guaranteed a distinct identity.
+            original = copy_file.with_name("Song.original.m4a")
+            copy_file.rename(original)
+            copy_file.write_text("replacement copy")
+            assert _identity(original) == copy_identity
+            assert _identity(copy_file) != copy_identity
+        else:
+            copy_file.unlink()
+            if damage == "not_regular":
+                copy_file.mkdir()
+        engine, session_factory = create_engine_and_sessionmaker(
+            f"sqlite+aiosqlite:///{settings.state_dir / 'downloader.db'}"
+        )
+
+        async def main() -> LibraryCopyCatalogOutcome:
+            item, primary, copy = self._rows()
+            async with session_factory() as session:
+                outcome = await stage_media_catalog_reference(
+                    session, storage, item, primary,
+                    placement_identity=_identity(plex_file),
+                    library_copy=LibraryCopyCatalogInput(copy, copy_identity),
+                )
+                assert copy not in session
+                await session.commit()
+            return outcome
+
+        try:
+            outcome = asyncio.run(main())
+        finally:
+            asyncio.run(engine.dispose())
+
+        assert outcome is expected
+        # Sanitized: a fixed token, never a path.
+        assert outcome.value == expected.value and "/" not in outcome.value
+        assert _row_count(settings, "library_items") == 1
+        assert self._media_rows(settings) == [
+            (COPY_ITEM_ID, "plex_music", "Song.m4a")
+        ]
+
+    def test_primary_failure_aborts_before_copy_verification(
+        self,
+        app_factory: Any,
+        settings: Settings,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        plex_root, plex_file, copy_file = self._layout(app_factory, settings)
+        storage = self._storage(settings, plex_root)
+        primary_identity = _identity(plex_file)
+        plex_file.unlink()
+        calls = self._spy_verify(monkeypatch)
+        engine, session_factory = create_engine_and_sessionmaker(
+            f"sqlite+aiosqlite:///{settings.state_dir / 'downloader.db'}"
+        )
+
+        async def main() -> None:
+            item, primary, copy = self._rows()
+            async with session_factory() as session:
+                with pytest.raises(MediaFileMissingError):
+                    await stage_media_catalog_reference(
+                        session, storage, item, primary,
+                        placement_identity=primary_identity,
+                        library_copy=LibraryCopyCatalogInput(
+                            copy, _identity(copy_file)
+                        ),
+                    )
+                await session.rollback()
+
+        try:
+            asyncio.run(main())
+        finally:
+            asyncio.run(engine.dispose())
+
+        assert calls == ["plex_music"]
+        assert copy_file.read_text() == "copy media"
+        assert _row_count(settings, "library_items") == 0
+        assert _row_count(settings, "media_files") == 0
+
+    def test_copy_insert_sql_failure_escapes_and_rolls_back_all(
+        self, app_factory: Any, settings: Settings
+    ) -> None:
+        plex_root, plex_file, copy_file = self._layout(app_factory, settings)
+        storage = self._storage(settings, plex_root)
+        engine, session_factory = create_engine_and_sessionmaker(
+            f"sqlite+aiosqlite:///{settings.state_dir / 'downloader.db'}"
+        )
+
+        async def main() -> None:
+            item, primary, copy = self._rows()
+            # A real NOT NULL violation raised by the copy row's flush.
+            copy.size_bytes = None  # type: ignore[assignment]
+            async with session_factory() as session:
+                with pytest.raises(IntegrityError):
+                    await stage_media_catalog_reference(
+                        session, storage, item, primary,
+                        placement_identity=_identity(plex_file),
+                        library_copy=LibraryCopyCatalogInput(
+                            copy, _identity(copy_file)
+                        ),
+                    )
+                await session.rollback()
+
+        try:
+            asyncio.run(main())
+        finally:
+            asyncio.run(engine.dispose())
+
+        assert _row_count(settings, "library_items") == 0
+        assert _row_count(settings, "media_files") == 0
+
+    def test_write_lock_is_held_during_copy_verification(
+        self,
+        app_factory: Any,
+        settings: Settings,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        plex_root, plex_file, copy_file = self._layout(app_factory, settings)
+        storage = self._storage(settings, plex_root)
+        database = settings.state_dir / "downloader.db"
+        real_verify = StorageService.verify_media_file
+        probes: list[str] = []
+
+        def competing_writer() -> str:
+            connection = sqlite3.connect(database, timeout=0, isolation_level=None)
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("ROLLBACK")
+                return "acquired"
+            except sqlite3.OperationalError as exc:
+                return str(exc)
+            finally:
+                connection.close()
+
+        def probing_verify(
+            self: StorageService,
+            storage_type: str,
+            path: str,
+            expected_identity: tuple[int, int],
+        ) -> Path:
+            if storage_type == MediaStorageType.APP_LIBRARY.value:
+                probes.append(competing_writer())
+            return real_verify(self, storage_type, path, expected_identity)
+
+        monkeypatch.setattr(StorageService, "verify_media_file", probing_verify)
+        engine, session_factory = create_engine_and_sessionmaker(
+            f"sqlite+aiosqlite:///{database}"
+        )
+
+        async def main() -> LibraryCopyCatalogOutcome:
+            item, primary, copy = self._rows()
+            async with session_factory() as session:
+                outcome = await stage_media_catalog_reference(
+                    session, storage, item, primary,
+                    placement_identity=_identity(plex_file),
+                    library_copy=LibraryCopyCatalogInput(
+                        copy, _identity(copy_file)
+                    ),
+                )
+                await session.commit()
+            return outcome
+
+        try:
+            outcome = asyncio.run(main())
+        finally:
+            asyncio.run(engine.dispose())
+
+        assert outcome is LibraryCopyCatalogOutcome.STAGED
+        assert probes == ["database is locked"]
+        # Control: once committed, the same competing writer succeeds.
+        assert competing_writer() == "acquired"
+        assert _row_count(settings, "media_files") == 2
+
+    def test_cancellation_during_copy_verification_propagates(
+        self,
+        app_factory: Any,
+        settings: Settings,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Cancelling while the optional copy is being verified is never
+        contained as a copy outcome: it escapes, and closing the caller's
+        transaction leaves neither the item nor any media row behind."""
+        plex_root, plex_file, copy_file = self._layout(app_factory, settings)
+        storage = self._storage(settings, plex_root)
+        real_verify = StorageService.verify_media_file
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def blocking_verify(
+            self: StorageService,
+            storage_type: str,
+            path: str,
+            expected_identity: tuple[int, int],
+        ) -> Path:
+            if storage_type != MediaStorageType.APP_LIBRARY.value:
+                return real_verify(self, storage_type, path, expected_identity)
+            try:
+                entered.set()
+                assert release.wait(timeout=5)
+                return real_verify(self, storage_type, path, expected_identity)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(StorageService, "verify_media_file", blocking_verify)
+        engine, session_factory = create_engine_and_sessionmaker(
+            f"sqlite+aiosqlite:///{settings.state_dir / 'downloader.db'}"
+        )
+
+        async def main() -> None:
+            item, primary, copy = self._rows()
+            try:
+                async with session_factory() as session:
+                    task = asyncio.create_task(
+                        stage_media_catalog_reference(
+                            session, storage, item, primary,
+                            placement_identity=_identity(plex_file),
+                            library_copy=LibraryCopyCatalogInput(
+                                copy, _identity(copy_file)
+                            ),
+                        )
+                    )
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    assert not task.done()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert copy not in session
+                # The caller's transaction is closed (rolled back) here.
+            finally:
+                release.set()
+                assert await asyncio.to_thread(finished.wait, 5)
+
+        try:
+            asyncio.run(main())
+        finally:
+            release.set()
+            asyncio.run(engine.dispose())
+
+        assert _row_count(settings, "library_items") == 0
+        assert _row_count(settings, "media_files") == 0
+
+    @pytest.mark.parametrize("case", [
+        "foreign_item",
+        "app_library_primary",
+        "plex_copy",
+        "same_identity",
+        "same_row",
+    ])
+    def test_ownership_guard_rejects_before_any_write(
+        self,
+        app_factory: Any,
+        settings: Settings,
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+    ) -> None:
+        plex_root, plex_file, copy_file = self._layout(app_factory, settings)
+        storage = self._storage(settings, plex_root)
+        calls = self._spy_verify(monkeypatch)
+        engine, session_factory = create_engine_and_sessionmaker(
+            f"sqlite+aiosqlite:///{settings.state_dir / 'downloader.db'}"
+        )
+
+        async def main() -> None:
+            if case == "foreign_item":
+                item, primary, copy = self._rows(copy_item_id="f" * 32)
+            elif case == "app_library_primary":
+                item, primary, copy = self._rows(
+                    primary_type=MediaStorageType.APP_LIBRARY.value
+                )
+            elif case == "plex_copy":
+                item, primary, copy = self._rows(
+                    copy_type=MediaStorageType.PLEX_MUSIC.value
+                )
+            else:
+                item, primary, copy = self._rows()
+            primary_identity = _identity(plex_file)
+            copy_identity = (
+                primary_identity if case == "same_identity" else _identity(copy_file)
+            )
+            if case == "same_row":
+                copy = primary
+            async with session_factory() as session:
+                with pytest.raises(ValueError):
+                    await stage_media_catalog_reference(
+                        session, storage, item, primary,
+                        placement_identity=primary_identity,
+                        library_copy=LibraryCopyCatalogInput(copy, copy_identity),
+                    )
+                # Nothing was staged: no transaction began, no row added.
+                assert not session.in_transaction()
+                assert not session.new
+
+        try:
+            asyncio.run(main())
+        finally:
+            asyncio.run(engine.dispose())
+
+        assert calls == []
         assert _row_count(settings, "library_items") == 0
         assert _row_count(settings, "media_files") == 0

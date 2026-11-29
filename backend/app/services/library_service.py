@@ -19,6 +19,8 @@ leave a dangling committed reference (§38, §51).
 import asyncio
 import sqlite3
 from contextlib import suppress
+from dataclasses import dataclass
+from enum import StrEnum
 
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -28,6 +30,7 @@ from app.domain.library import (
     DeleteMediaFileOutcome,
     LibraryItemDto,
     LibraryListResponse,
+    MediaStorageType,
 )
 from app.models.library import LibraryItem, MediaFile
 from app.repositories import library as library_repo
@@ -102,6 +105,92 @@ def _operational_error_outcome(error: OperationalError) -> DeleteMediaFileOutcom
     return DeleteMediaFileOutcome.DATABASE_ERROR
 
 
+_PLEX_STORAGE_TYPES = frozenset(
+    {MediaStorageType.PLEX_MUSIC.value, MediaStorageType.PLEX_VIDEO.value}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryCopyCatalogInput:
+    """The extra App Library copy of a Plex primary (PRODUCT_SPEC.md §11).
+
+    ``placement_identity`` must be the ``(st_dev, st_ino)`` the storage
+    boundary captured when it published the copy (``LibraryCopyPlaced``),
+    never a value re-read from the path by the caller.
+    """
+
+    media_file: MediaFile
+    placement_identity: tuple[int, int]
+
+
+class LibraryCopyCatalogOutcome(StrEnum):
+    """Sanitized, path-free result of the optional App Library copy row."""
+
+    NOT_REQUESTED = "not_requested"
+    STAGED = "staged"
+    MISSING = "missing"
+    NOT_REGULAR = "not_regular"
+    CHANGED = "changed"
+    UNAVAILABLE = "unavailable"
+    STORAGE_ERROR = "storage_error"
+
+
+def _validate_library_copy(
+    item: LibraryItem,
+    media_file: MediaFile,
+    placement_identity: tuple[int, int],
+    library_copy: LibraryCopyCatalogInput,
+) -> None:
+    """Refuse an invalid copy request before any write (caller bug).
+
+    The copy is one more physical file of the *same* logical item
+    (ARCHITECTURE.md §35): it must be bound to the item's id like the
+    primary, the primary must be a Plex copy and the extra one an App
+    Library copy, and it must be its own inode.
+    """
+    copy = library_copy.media_file
+    if copy is media_file:
+        raise ValueError("library copy must be a separate media file row")
+    if media_file.library_item_id != item.id or copy.library_item_id != item.id:
+        raise ValueError("library copy must belong to the primary's library item")
+    if media_file.storage_type not in _PLEX_STORAGE_TYPES:
+        raise ValueError("library copy requires a Plex primary copy")
+    if copy.storage_type != MediaStorageType.APP_LIBRARY.value:
+        raise ValueError("library copy must be stored in the App Library")
+    if library_copy.placement_identity == placement_identity:
+        raise ValueError("library copy must be a distinct physical file")
+
+
+async def _verify_library_copy(
+    storage: StorageService, library_copy: LibraryCopyCatalogInput
+) -> LibraryCopyCatalogOutcome | None:
+    """Verify the optional copy; ``None`` on success, else its outcome.
+
+    Only the storage boundary's expected typed failures and ``OSError``
+    are contained; the messages (which can carry paths) are dropped.
+    Cancellation, SQLAlchemy and programming errors propagate.
+    """
+    copy = library_copy.media_file
+    try:
+        await asyncio.to_thread(
+            storage.verify_media_file,
+            copy.storage_type,
+            copy.path,
+            library_copy.placement_identity,
+        )
+    except MediaFileMissingError:
+        return LibraryCopyCatalogOutcome.MISSING
+    except MediaFileNotRegularError:
+        return LibraryCopyCatalogOutcome.NOT_REGULAR
+    except MediaFileTargetChangedError:
+        return LibraryCopyCatalogOutcome.CHANGED
+    except (StorageTargetError, StoragePathError):
+        return LibraryCopyCatalogOutcome.UNAVAILABLE
+    except (StorageDeleteFailedError, OSError):
+        return LibraryCopyCatalogOutcome.STORAGE_ERROR
+    return None
+
+
 async def stage_media_catalog_reference(
     session: AsyncSession,
     storage: StorageService,
@@ -109,7 +198,8 @@ async def stage_media_catalog_reference(
     media_file: MediaFile,
     *,
     placement_identity: tuple[int, int],
-) -> None:
+    library_copy: LibraryCopyCatalogInput | None = None,
+) -> LibraryCopyCatalogOutcome:
     """Stage a finalized copy's catalog rows under the safe write protocol.
 
     This is the one production protocol for committing ``media_files``
@@ -129,7 +219,20 @@ async def stage_media_catalog_reference(
     makes it sound: no delete can unlink between the re-verification
     and this transaction's commit. Never commits; touches the
     filesystem only through the storage boundary.
+
+    ``library_copy`` (PRODUCT_SPEC.md §11, ARCHITECTURE.md §35) adds the
+    optional extra App Library copy of a Plex primary as a second
+    ``media_files`` row of the same item. Its ownership is validated
+    before any write (``ValueError``). The primary is staged and
+    verified first exactly as without a copy — its failures propagate.
+    The copy is then verified under the still-held write lock *before*
+    its row is inserted; an expected storage failure stages no copy row
+    and returns a path-free outcome so the primary stays committable.
+    Database errors of the copy insert propagate (the caller rolls the
+    whole transaction back). Returns ``NOT_REQUESTED`` without a copy.
     """
+    if library_copy is not None:
+        _validate_library_copy(item, media_file, placement_identity, library_copy)
     await library_repo.add_library_item(session, item)
     await library_repo.add_media_file(session, media_file)
     await asyncio.to_thread(
@@ -138,6 +241,13 @@ async def stage_media_catalog_reference(
         media_file.path,
         placement_identity,
     )
+    if library_copy is None:
+        return LibraryCopyCatalogOutcome.NOT_REQUESTED
+    failure = await _verify_library_copy(storage, library_copy)
+    if failure is not None:
+        return failure
+    await library_repo.add_media_file(session, library_copy.media_file)
+    return LibraryCopyCatalogOutcome.STAGED
 
 
 class LibraryService:
