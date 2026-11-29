@@ -33,9 +33,14 @@ class CreateJobRequest(BaseModel):
     # Common to single and collection; outside the mutual-exclusion set.
     output_profile: OutputProfile | None = None
     destination: str = APP_LIBRARY_DESTINATION
+    # Request-only opt-in for the extra App Library copy (PRODUCT_SPEC §11);
+    # meaningful only with a Plex primary destination.
+    library_copy: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def validate_choice(self) -> "CreateJobRequest":
+        if self.library_copy and self.destination == APP_LIBRARY_DESTINATION:
+            raise ValueError("The extra App Library copy requires a Plex destination")
         if self.variant_id is not None:
             if any(key in self.model_fields_set for key in (
                 "item_ids", "collection_mode", "collection_profile"
@@ -99,6 +104,7 @@ async def create_job(
             collection_mode=request.collection_mode,
             collection_profile=request.collection_profile,
             output_profile=request.output_profile,
+            library_copy=request.library_copy,
         )
     except JobError as exc:
         return _error_response(exc)

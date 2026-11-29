@@ -330,6 +330,93 @@ def test_unselectable_plex_collection_destination_is_rejected(
     assert _row_count(settings) == 0
 
 
+def _copy_flags(settings: Settings) -> list[tuple[int, int]]:
+    with sqlite3.connect(settings.state_dir / "downloader.db") as connection:
+        return connection.execute(
+            "SELECT library_copy_requested, keep_app_copy FROM download_jobs"
+        ).fetchall()
+
+
+@pytest.mark.parametrize("body,code", [
+    ({"library_copy": True}, "invalid_request"),
+    ({"library_copy": True, "destination": "app_library"}, "invalid_request"),
+    ({"library_copy": "true", "destination": "plex_music"}, "invalid_request"),
+    ({"library_copy": 1, "destination": "plex_music"}, "invalid_request"),
+    ({"library_copy": None, "destination": "plex_music"}, "invalid_request"),
+    ({"library_copy": True, "destination": "plex_video"}, "invalid_destination"),
+    ({"library_copy": True, "destination": "device"}, "invalid_destination"),
+])
+def test_collection_library_copy_rejections(
+    client: TestClient, analyzer: FakeAnalyzer, settings: Settings,
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, Any], code: str,
+) -> None:
+    storage = cast(FastAPI, client.app).state.job_service._storage
+    monkeypatch.setattr(storage, "destination_selectable", lambda target: True)
+    request = request_for(analyze(client, analyzer))
+    request.update(body)
+    response = client.post("/api/v1/jobs", json=request)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == code
+    assert _row_count(settings) == 0
+
+
+@pytest.mark.parametrize("mode,destination", [("audio", "plex_music"), ("video", "plex_video")])
+def test_collection_library_copy_keeps_unavailable_plex_error(
+    client: TestClient, analyzer: FakeAnalyzer, settings: Settings, mode: str, destination: str,
+) -> None:
+    request = request_for(analyze(client, analyzer))
+    request.update(collection_mode=mode, destination=destination, library_copy=True)
+    response = client.post("/api/v1/jobs", json=request)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "destination_unavailable"
+    assert _row_count(settings) == 0
+
+
+@pytest.mark.parametrize("mode,destination", [("audio", "plex_music"), ("video", "plex_video")])
+@pytest.mark.parametrize("body,stored", [
+    ({}, 0), ({"library_copy": False}, 0), ({"library_copy": True}, 1),
+])
+def test_collection_library_copy_activates_gated_cancel_and_survives_retry(
+    client: TestClient, analyzer: FakeAnalyzer, settings: Settings,
+    monkeypatch: pytest.MonkeyPatch, mode: str, destination: str,
+    body: dict[str, Any], stored: int,
+) -> None:
+    application = cast(FastAPI, client.app)
+    manager = application.state.queue_manager
+    monkeypatch.setattr(
+        application.state.job_service._storage, "destination_selectable", lambda target: True)
+    gated: list[str] = []
+    real_gate = manager.commit_collection_cancel_under_gate
+
+    async def spy_gate(job_id: str, commit: Any) -> Any:
+        gated.append(job_id)
+        return await real_gate(job_id, commit)
+
+    monkeypatch.setattr(manager, "commit_collection_cancel_under_gate", spy_gate)
+    request = request_for(analyze(client, analyzer))
+    request.update(collection_mode=mode, destination=destination, **body)
+    response = client.post("/api/v1/jobs", json=request)
+    assert response.status_code == 200, response.json()
+    job = response.json()
+    assert "library_copy" not in job and "library_copy_requested" not in job
+    assert client.get(f"/api/v1/jobs/{job['id']}").json() == job
+    assert client.get("/api/v1/jobs").json()["jobs"] == [job]
+    assert _copy_flags(settings) == [(stored, 0)]
+
+    cancelled = client.post(f"/api/v1/jobs/{job['id']}/cancel")
+    assert cancelled.status_code == 200, cancelled.json()
+    assert cancelled.json()["status"] == "cancelled"
+    assert set(cancelled.json()) == set(job)
+    # Only the persisted Plex opt-in serializes the marker with the publish gate.
+    assert gated == ([job["id"]] if stored else [])
+    retried = client.post(f"/api/v1/jobs/{job['id']}/retry")
+    assert retried.status_code == 200, retried.json()
+    assert retried.json()["status"] == "queued"
+    assert retried.json()["destination"] == destination
+    assert set(retried.json()) == set(job)
+    assert _copy_flags(settings) == [(stored, 0)]
+
+
 @pytest.mark.parametrize("extra", [
     {"variant_id": "audio-best"}, {"source_url": "https://evil.example"},
     {"format_id": "137"}, {"raw_args": ["--exec", "evil"]}, {"item_profiles": []},

@@ -24,8 +24,12 @@ from app.services.job_mapping import job_to_dto
 from app.services.job_runner import _JobExecution
 from tests.fake_binaries import fake_ytdlp_fail, fake_ytdlp_ok, fake_ytdlp_slow
 from tests.test_jobs import (
+    _COPY_WARNING,
+    AUDIO_VARIANT,
     _activity_messages,
+    _copy_flags,
     _expire_analysis,
+    _plex_overrides,
     create_analysis,
     create_job,
     wait_for_job,
@@ -88,6 +92,41 @@ def test_failed_retry_completes_same_record_with_stored_expired_analysis(
         messages = _activity_messages(settings, job["id"])
         assert any(message.startswith("Failed:") for message in messages)
         assert messages.count("Retry queued") == 1
+
+
+def test_failed_plex_retry_keeps_library_copy_opt_in_and_writes_copy(
+    app_factory: Any, settings: Any, tmp_path: Path
+) -> None:
+    binaries = app_factory.binaries
+    extra = _plex_overrides(tmp_path)
+    failing = fake_ytdlp_fail(binaries, "Network error: connection reset")
+    with app_factory(
+        yt_dlp=failing, ffmpeg=str(binaries / "ffmpeg-missing"), extra=extra
+    ) as client:
+        analysis = create_analysis(client)
+        job = client.post("/api/v1/jobs", json={
+            "analysis_id": analysis["analysis_id"], "variant_id": AUDIO_VARIANT,
+            "destination": "plex_music", "library_copy": True,
+        }).json()
+        failed = wait_for_job(client, job["id"], statuses={"failed"})
+        assert failed["error"]["retryable"]
+        assert _copy_flags(settings) == [(1, 0)]
+        assert client.portal is not None
+        client.portal.call(client.app.state.queue_manager.wait_for_attempt, job["id"])
+        fake_ytdlp_ok(binaries)
+        response = client.post(f"/api/v1/jobs/{job['id']}/retry")
+        assert response.status_code == 200, response.json()
+        assert set(response.json()) == set(job)
+        assert _copy_flags(settings) == [(1, 0)]
+        final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+        client.portal.call(client.app.state.queue_manager.wait_for_attempt, job["id"])
+
+    assert final["status"] == "completed", final
+    assert final["destination"] == "plex_music"
+    assert _copy_flags(settings) == [(1, 0)]
+    assert sorted(os.listdir(extra["plex_music_dir"])) == [final["final_path"]]
+    assert (settings.library_dir / "audio" / final["final_path"]).read_text() == "fake media"
+    assert _COPY_WARNING not in _activity_messages(settings, job["id"])
 
 
 def test_restart_interrupted_retry_completes(app_factory: Any, settings: Any) -> None:

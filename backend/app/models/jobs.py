@@ -69,9 +69,12 @@ class DownloadJob(Base):
     destination: Mapped[str] = mapped_column(String(32), nullable=False)
     conflict_policy: Mapped[str] = mapped_column(String(16), nullable=False)
     keep_app_copy: Mapped[bool] = mapped_column(nullable=False)
-    # Durable extra App Library copy request (§11; migration 0009). Schema-only:
-    # not yet written by any request path or read by any runner/DTO. Defaults
-    # apply only on INSERT; in-place updates must never reset it.
+    # Durable extra App Library copy request (§11; migration 0009). Written only
+    # at job creation from the request's ``library_copy`` (Plex destinations
+    # only); read by the single/collection runners and collection cancel gating,
+    # never exposed in a DTO. Defaults apply only on INSERT; in-place updates
+    # (Retry, recovery, settlement) must never reset it. ``keep_app_copy`` is
+    # the unrelated legacy column, always written False.
     library_copy_requested: Mapped[bool] = mapped_column(
         nullable=False, default=False, server_default=text("0")
     )

@@ -1839,7 +1839,7 @@ _COPY_PATH = "audio/Test Video.mp4"
 def _insert_queued_single_job(
     settings: Settings, analysis_id: str, *, library_copy_requested: bool
 ) -> None:
-    """Persist a queued single Plex Music job; no API sets the opt-in yet."""
+    """Persist a queued single Plex Music job directly (API path: TestLibraryCopyRequest)."""
 
     async def _insert() -> None:
         engine = create_async_engine(
@@ -2313,6 +2313,199 @@ class TestSingleLibraryCopy:
         messages = _activity_messages(settings, _COPY_JOB_ID)
         assert "Cancelled" not in messages
         assert _COPY_WARNING not in messages
+
+
+def _copy_flags(settings: Settings) -> list[tuple[int, int]]:
+    with sqlite3.connect(settings.state_dir / "downloader.db") as connection:
+        return connection.execute(
+            "SELECT library_copy_requested, keep_app_copy FROM download_jobs ORDER BY id"
+        ).fetchall()
+
+
+_INVALID_REQUEST = {
+    "code": "invalid_request",
+    "message": "The request payload is invalid.",
+    "retryable": False,
+    "analysis_id": None,
+}
+
+
+class TestLibraryCopyRequest:
+    """M7-LibraryCopyAPI: request-only ``library_copy`` on POST /jobs (§11)."""
+
+    @pytest.mark.parametrize("value", ["true", "false", 1, 0, None, [], {}])
+    def test_non_bool_values_are_rejected(
+        self, app_factory: Any, settings: Settings, tmp_path: Path, value: Any,
+    ) -> None:
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=_plex_overrides(tmp_path),
+        ) as client:
+            analysis = create_analysis(client)
+            response = client.post("/api/v1/jobs", json={
+                "analysis_id": analysis["analysis_id"], "variant_id": AUDIO_VARIANT,
+                "destination": "plex_music", "library_copy": value,
+            })
+
+        assert response.status_code == 422
+        assert response.json()["error"] == _INVALID_REQUEST
+        assert _row_count(settings, "download_jobs") == 0
+        assert _row_count(settings, "activity_events") == 0
+
+    @pytest.mark.parametrize("destination", ["app_library", None])
+    def test_true_with_app_library_or_default_is_rejected(
+        self, app_factory: Any, settings: Settings, destination: str | None,
+    ) -> None:
+        with app_factory(yt_dlp=fake_ytdlp_ok(app_factory.binaries)) as client:
+            analysis = create_analysis(client)
+            body: dict[str, Any] = {
+                "analysis_id": analysis["analysis_id"], "variant_id": MUXED_VARIANT,
+                "library_copy": True,
+            }
+            if destination is not None:
+                body["destination"] = destination
+            response = client.post("/api/v1/jobs", json=body)
+
+        assert response.status_code == 422
+        assert response.json()["error"] == _INVALID_REQUEST
+        assert _row_count(settings, "download_jobs") == 0
+        assert _row_count(settings, "activity_events") == 0
+
+    def test_service_rejects_true_with_app_library_for_direct_callers(
+        self, app_factory: Any, settings: Settings,
+    ) -> None:
+        from app.domain.actors import Actor
+        from app.domain.jobs import JobError, JobErrorCode
+
+        with app_factory(yt_dlp=fake_ytdlp_ok(app_factory.binaries)) as client:
+            analysis = create_analysis(client)
+            service = client.app.state.job_service  # type: ignore[attr-defined]
+
+            async def create() -> None:
+                await service.create_job(
+                    Actor(id="local"), analysis_id=analysis["analysis_id"],
+                    variant_id=MUXED_VARIANT, destination="app_library", library_copy=True,
+                )
+
+            assert client.portal is not None
+            with pytest.raises(JobError) as caught:
+                client.portal.call(create)
+
+        assert caught.value.code == JobErrorCode.INVALID_DESTINATION
+        assert caught.value.http_status == 422
+        assert _row_count(settings, "download_jobs") == 0
+
+    @pytest.mark.parametrize("body", [{}, {"library_copy": False}])
+    def test_omitted_or_false_persists_false_with_unchanged_envelope(
+        self, app_factory: Any, settings: Settings, tmp_path: Path, body: dict[str, Any],
+    ) -> None:
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=_plex_overrides(tmp_path),
+        ) as client:
+            analysis = create_analysis(client)
+            app_job = create_job(client, analysis).json()
+            response = client.post("/api/v1/jobs", json={
+                "analysis_id": analysis["analysis_id"], "variant_id": AUDIO_VARIANT,
+                "destination": "plex_music", **body,
+            })
+
+        assert response.status_code == 200, response.json()
+        job = response.json()
+        assert set(job) == set(app_job)
+        assert "library_copy" not in job and "library_copy_requested" not in job
+        assert sorted(_copy_flags(settings)) == [(0, 0), (0, 0)]
+
+    @pytest.mark.parametrize(
+        ("variant_id", "destination"),
+        [(AUDIO_VARIANT, "plex_video"), (MUXED_VARIANT, "plex_music"),
+         (MUXED_VARIANT, "device")],
+    )
+    def test_true_keeps_mismatch_and_unknown_destination_errors(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        variant_id: str, destination: str,
+    ) -> None:
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=_plex_overrides(tmp_path),
+        ) as client:
+            analysis = create_analysis(client)
+            response = client.post("/api/v1/jobs", json={
+                "analysis_id": analysis["analysis_id"], "variant_id": variant_id,
+                "destination": destination, "library_copy": True,
+            })
+
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "invalid_destination"
+        assert _row_count(settings, "download_jobs") == 0
+        assert _row_count(settings, "activity_events") == 0
+
+    @pytest.mark.parametrize(
+        ("variant_id", "destination"),
+        [(AUDIO_VARIANT, "plex_music"), (MUXED_VARIANT, "plex_video")],
+    )
+    @pytest.mark.parametrize("configured", [False, True])
+    def test_true_keeps_unavailable_destination_error(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        variant_id: str, destination: str, configured: bool,
+    ) -> None:
+        extra = _plex_overrides(tmp_path, create=False) if configured else None
+        with app_factory(yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=extra) as client:
+            analysis = create_analysis(client)
+            response = client.post("/api/v1/jobs", json={
+                "analysis_id": analysis["analysis_id"], "variant_id": variant_id,
+                "destination": destination, "library_copy": True,
+            })
+
+        assert response.status_code == 422
+        error = response.json()["error"]
+        assert error["code"] == "destination_unavailable"
+        assert error["retryable"] is False
+        assert str(tmp_path) not in response.text
+        assert _row_count(settings, "download_jobs") == 0
+
+    @pytest.mark.parametrize(
+        ("variant_id", "destination", "plex_key", "kind_dir"),
+        [(AUDIO_VARIANT, "plex_music", "plex_music_dir", "audio"),
+         (MUXED_VARIANT, "plex_video", "plex_video_dir", "video")],
+    )
+    def test_api_opt_in_runs_plex_primary_plus_physical_copy(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        variant_id: str, destination: str, plex_key: str, kind_dir: str,
+    ) -> None:
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            extra=extra,
+        ) as client:
+            analysis = create_analysis(client)
+            response = client.post("/api/v1/jobs", json={
+                "analysis_id": analysis["analysis_id"], "variant_id": variant_id,
+                "destination": destination, "library_copy": True,
+            })
+            assert response.status_code == 200, response.json()
+            job = response.json()
+            assert job["destination"] == destination
+            assert "library_copy" not in job and "library_copy_requested" not in job
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+            assert client.portal is not None
+            client.portal.call(client.app.state.queue_manager.wait_for_attempt, job["id"])
+            listed = client.get("/api/v1/jobs").json()["jobs"]
+            library = client.get("/api/v1/library").json()
+
+        assert final["status"] == "completed", final
+        assert set(final) == set(job)
+        assert [entry["id"] for entry in listed] == [job["id"]]
+        assert set(listed[0]) == set(job)
+        assert _copy_flags(settings) == [(1, 0)]
+        name = final["final_path"]
+        assert sorted(os.listdir(extra[plex_key])) == [name]
+        copies = list((settings.library_dir / kind_dir).iterdir())
+        assert [path.name for path in copies] == [name]
+        assert copies[0].read_text() == "fake media"
+        [item] = library["items"]
+        assert [copy["storage_type"] for copy in item["media_files"]] == [
+            destination, "app_library",
+        ]
+        assert _COPY_WARNING not in _activity_messages(settings, job["id"])
 
 
 class TestJobErrorRetryabilityTaxonomy:

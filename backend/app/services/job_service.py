@@ -157,11 +157,15 @@ class JobService:
         collection_mode: str | None = None,
         collection_profile: CollectionProfile | None = None,
         output_profile: OutputProfile | None = None,
+        library_copy: bool = False,
     ) -> DownloadJob:
         # Destination rules are enforced here, independent of the UI
         # (PRODUCT_SPEC §11): only known destinations; a Plex destination
         # must be configured and have passed this startup's write check.
         if destination not in JOB_DESTINATIONS:
+            raise JobError(JobErrorCode.INVALID_DESTINATION)
+        # The extra App Library copy needs a Plex primary destination.
+        if library_copy and destination not in PLEX_DESTINATION_MEDIA_KINDS:
             raise JobError(JobErrorCode.INVALID_DESTINATION)
         if destination != APP_LIBRARY_DESTINATION and (
             self._storage is None or not self._storage.destination_selectable(destination)
@@ -257,6 +261,7 @@ class JobService:
             destination=destination,
             conflict_policy=SKIP_EXISTING_POLICY,
             keep_app_copy=False,
+            library_copy_requested=library_copy,
             status=JobStatus.QUEUED.value,
             progress_percent=0.0,
             created_at=now,

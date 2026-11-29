@@ -35,11 +35,12 @@ def anyio_backend() -> str:
 
 
 async def seed(sessions: Any, statuses: list[str], status: str = "analyzing",
-               marker: bool = False) -> None:
+               marker: bool = False, **values: Any) -> None:
     async with sessions() as session:
         await jobs.stage_collection_job(session, parent(
             status=status, progress_percent=99,
             collection_cancel_requested_at=datetime.now(UTC) if marker else None,
+            **values,
         ), [child(i + 1, status=s, error_code="network_error" if i % 2 else "timeout",
                   error_message="persisted reason", error_detail="persisted detail",
                   speed_bytes_per_second=9, eta_seconds=7, final_path="placed-uncompleted")
@@ -135,6 +136,24 @@ async def test_durable_cancel_matrix_and_marker_retained(
         async with sessions() as session:
             assert await snapshot(session) == after
         assert len(bus.events) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("marker", [False, True])
+async def test_recovery_retains_library_copy_opt_in(tmp_path: Path, marker: bool) -> None:
+    engine, sessions = factory(tmp_path)
+    _, manager, _ = runtime(sessions)
+    try:
+        await seed(sessions, ["downloading", "completed"], marker=marker,
+                   collection_mode="audio", destination="plex_music",
+                   keep_app_copy=False, library_copy_requested=True)
+        await manager._recover_interrupted_jobs()
+        async with sessions() as session:
+            [row] = (await snapshot(session))["download_jobs"]
+        assert row["status"] == ("cancelled" if marker else "failed")
+        assert (row["library_copy_requested"], row["keep_app_copy"]) == (True, False)
     finally:
         await engine.dispose()
 
