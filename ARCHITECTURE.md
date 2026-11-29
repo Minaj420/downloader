@@ -1641,6 +1641,8 @@ This should exist even before cookie support is implemented.
 
 # 45. Platform Selection Behaviour
 
+Planned v0.1 UI change (approved; not implemented; product rule: PRODUCT_SPEC §4; timing: §59 plan item 10): the frontend removes the manual platform dropdown and its mismatch correction offer. The backend `platform_hint` contract below is unchanged; no API change is requested.
+
 Frontend default:
 
 ```text
@@ -1730,9 +1732,10 @@ Docker mount configuration remains an administrator/deployment concern.
 - S2a/S2b/S2c (persisted; post-v0.1 future backlog, §60): `app_settings` migration and DB-backed `GET`, validated `PATCH`, and Settings UI defaults. Not v0.1 and not scheduled in M9. Design points (DB preference versus environment bootstrap fallback; concurrency bounds and effect on current jobs) are deferred with it.
 - Optional welcome screen: post-v0.1, not v0.1.
 
-**Browser-local preferences (approved; planned, not implemented; frontend-only, no backend).**
+**Browser-local preferences (approved; frontend-only, no backend; status per item).**
 
-- Remember last selection (v0.1): the frontend stores the user's last choices in browser `localStorage`; there is no backend preference storage, and S2 settings stay post-v0.1. Only choice-shaped identifiers are stored — never raw URLs or full metadata. This is distinct from the `sessionStorage` draft restore, which holds job/analysis IDs (K2; v0.2, §59). Technical boundary (proposal; exact fields and versioning are design, not a user-defined preference set): restore only values that are still among the currently available, validated choices; a corrupt or unknown entry falls back to the default; denied/unavailable storage degrades to defaults without error.
+- Remember last selection (v0.1; implemented in M6-LastSelection, user Compose smoke status: STATE.md): the frontend stores the user's last choices in browser `localStorage`; there is no backend preference storage, and S2 settings stay post-v0.1. Only choice-shaped identifiers are stored — never raw URLs or full metadata. This is distinct from the `sessionStorage` draft restore, which holds job/analysis IDs (K2; v0.2, §59). Technical boundary (proposal; exact fields and versioning are design, not a user-defined preference set): restore only values that are still among the currently available, validated choices; a corrupt or unknown entry falls back to the default; denied/unavailable storage degrades to defaults without error.
+- Remember last format selection switch (v0.2; approved; planned, not implemented; product rule: PRODUCT_SPEC §6): a browser-local Settings switch, frontend-only, no backend setting and not S2.
 - Theme Light/Dark/System (future; not v0.1-required): may later be added as frontend-only `localStorage`. Observed today: `frontend/src/styles.css` defines `:root` tokens with a `prefers-color-scheme: dark` override (system support exists); the App has no manual selector or persistence. Expected cost is a small bounded frontend task: extend via `data-theme` with simple token mappings (no theme framework), and update `frontend/scripts/check-contrast.mjs`, which currently parses the media-query block.
 
 ---
@@ -2050,14 +2053,15 @@ The architectural foundation must nevertheless allow those features to be added 
 3. Q3 (finding 10), a separate task: bulk Clear History; preview shows only the job count (no space/byte estimate); partial failure = `N jobs could not be deleted` summary + Activity; cancelled excluded by default, `include_cancelled` option, failed staging included, Library untouched, no per-job DELETE.
 4. M6.5 text tags.
 5. M6.5 presentation UI plus basic error texts: the analysis-failure `View Activity` requirement and example button are removed (error message + Retry stay; Queue/history Activity stays). Platform icons are explicitly v0.1 here (PRODUCT_SPEC §4); source is the user-approved set of 10 Simple Icons SVGs (https://simpleicons.org) as local frontend assets; the license/trademark review is deferred by the user and not verified. The Auto Select detected-platform display (PRODUCT_SPEC §4) is implemented.
-6. Remember last selection in `localStorage`.
+6. Remember last selection in `localStorage` (implemented in M6-LastSelection; status: STATE.md).
 7. M7 opening: storage writability check + S1 (S1 shows no result before the probe exists; not designed here).
 8. Plex Music/Videos, Library extra copy, safe Delete modal (`Also delete files` OFF by default, M7 copy selection). Real Plex Music scan with M6.5 embedded text tags plus meaningful file names; if that is insufficient, only the smallest needed directory layout is a separate task. M6.6 is not withdrawn (v0.2).
 9. M6.7 track artwork (user-approved schedule change: runs after the M7 Plex work so newly downloaded audio tracks in v0.1 carry their embedded source thumbnail; not implemented; PRODUCT_SPEC §14): a track's own source thumbnail as square crop for supported new single audio tracks and audio collection children; no reprocessing of existing Library items; no general playlist thumbnail; missing or broken artwork never blocks the download; WAV, Original WebM fallback, video and other unsupported containers stay excluded; the existing tag/artwork failure policy is unchanged. Embedding a track thumbnail does not depend on M6.6 album grouping. Album-wide `cover.jpg` selection stays an open follow-up, conditional on an album folder under the existing rules; it is not an acceptance requirement and its timing is not decided. Remove/replace (M6.8) stays future.
-10. One focused security round (see Release Security Hardening below).
-11. Final fresh full gate and batched Compose acceptance.
+10. v0.1 UI package (approved user decisions; planned, not implemented; runs after M7 and M6.7, before the security round). Rules are authoritative in PRODUCT_SPEC (sections below) and are not repeated here: manual platform dropdown removal (§4; no API change, §45 here), YouTube Music Audio default (§6; depends on the single-item Audio / Video choice, §6, for conditional video quality visibility, no separate timetable), single audio source selector (§8), History row source badge and completion date (§17), Active/queued details in their own card (§17; this supersedes the implemented single top slot for Active details in the Q1 rule (6) record below while the job's card is present; the missing-History-row fallback and Retry transitions stay, and priority when both coexist is open).
+11. One focused security round (see Release Security Hardening below).
+12. Final fresh full gate and batched Compose acceptance.
 
-**Deferred to v0.2 (approved; not implemented; PRODUCT_SPEC section in parentheses):** M6.6 album grouping (§13, §14), M6.8 metadata editing (§13, §14), M6.9 external cover search (§14), M8 device download (§11, §31, §35), M9-C Replace/Keep Both (§16), mobile polish beyond basic usability (§34), M9-L Library detail extras (§20), theme selector (§33), K2 draft restore (§6), analysis `Load 25 more`/`Show all` (§10; v0.1 keeps the first 25 and the 200 selected-item cap).
+**Deferred to v0.2 (approved; not implemented; PRODUCT_SPEC section in parentheses):** M6.6 album grouping (§13, §14; first subset App Library only, §13), Remember last format selection switch (§6, §23; §47 here), Link Grab browser extension (§33), M6.8 metadata editing (§13, §14), M6.9 external cover search (§14), M8 device download (§11, §31, §35), M9-C Replace/Keep Both (§16), mobile polish beyond basic usability (§34), M9-L Library detail extras (§20), theme selector (§33), K2 draft restore (§6), analysis `Load 25 more`/`Show all` (§10; v0.1 keeps the first 25 and the 200 selected-item cap).
 
 Recommended order:
 
@@ -2437,7 +2441,7 @@ M9 sub-tasks (all v0.2; not started):
 
 ## v0.1 Release Security Hardening / Audit
 
-One focused release security round (active plan item 10): one existing reviewer's read-only pass, not nine separate tasks, after the v0.1 feature items 1–9 (including M6.7 track artwork) and before the final gate (item 11). Status: NOT STARTED / planned. Documenting this stage does not authorize starting it, is not execution or acceptance, and does not change the current milestone plan or the next bounded task.
+One focused release security round (active plan item 11): one existing reviewer's read-only pass, not nine separate tasks, after the v0.1 feature items 1–10 (including M6.7 track artwork and the v0.1 UI package) and before the final gate (item 12). Status: NOT STARTED / planned. Documenting this stage does not authorize starting it, is not execution or acceptance, and does not change the current milestone plan or the next bounded task.
 
 This stage is not a new feature, not post-v0.1 scope, not a public-exposure or authentication change, and not continuous security infrastructure. The current private Tailscale / no-auth assumption (PRODUCT_SPEC section 24) and the security rules of sections 49–50 remain unchanged. No recurring telemetry, dashboards, metrics, or recurring audit infrastructure is introduced.
 
@@ -2461,7 +2465,7 @@ v0.1 checks (one pass over these areas, not separate tasks):
 6. Server-side validation; SSE and error responses leaking sensitive data.
 7. Real Compose: ports, mounts, secrets, container user, known serious dependency risks.
 8. Collection/queue limits, timeouts, safe failure on a full disk.
-9. Targeted regression, fresh full gate and real Compose acceptance (item 11).
+9. Targeted regression, fresh full gate and real Compose acceptance (item 12).
 
 Do not implement all milestones in one agent task.
 

@@ -7,9 +7,11 @@
 
 ---
 
-**v0.1 / v0.2 scope split (approved user decision; authoritative where older text below conflicts; deferred items are NOT implemented).** The v0.1 order is the active plan in ARCHITECTURE §59 (plan items 1–11): Q2, finding 3 naming/collision plus collection ceilings, Q3 Clear History, M6.5 text tags, M6.5 presentation/basic error texts/platform icons, last-selection memory, M7 opening (write check + S1), Plex Music/Videos with Library extra copy and safe delete, M6.7 track artwork embedding (user-moved after M7; §14), one focused security round, final fresh gate and Compose acceptance. Deferred to **v0.2** (section where each is specified):
+**v0.1 / v0.2 scope split (approved user decision; authoritative where older text below conflicts; deferred items are NOT implemented).** The v0.1 order is the active plan in ARCHITECTURE §59 (plan items 1–12): Q2, finding 3 naming/collision plus collection ceilings, Q3 Clear History, M6.5 text tags, M6.5 presentation/basic error texts/platform icons, last-selection memory, M7 opening (write check + S1), Plex Music/Videos with Library extra copy and safe delete, M6.7 track artwork embedding (user-moved after M7; §14), the v0.1 UI package (platform dropdown removal §4, YouTube Music Audio default §6, single audio source selector §8, History rows and Active/queued details §17; planned), one focused security round, final fresh gate and Compose acceptance. Deferred to **v0.2** (section where each is specified):
 
-- M6.6 album grouping, Various Artists and album/disc audio numbering (§13, §14)
+- M6.6 album grouping, Various Artists and album/disc audio numbering (§13, §14); its first subset is App Library only (§13)
+- browser-local `Remember last format selection` switch (§6, §23)
+- Link Grab browser extension (§33)
 - M6.8 metadata selection/editing (§13, §14), M6.9 external cover search (§14)
 - M8 Download to this device (§11, §31, §35 item 12)
 - M9-C Replace / Keep Both choice surface (§16)
@@ -121,7 +123,9 @@ Users are responsible for downloading media they are permitted to access and sav
 
 # 4. Platform Selection
 
-The New Download screen must include a platform dropdown.
+**Manual platform dropdown removal (approved user decision; v0.1; planned, not implemented; timing: ARCHITECTURE §59 plan item 10).** New Download removes the manual platform dropdown; the URL field and `Analyze` stay. Platform detection is automatic (the Auto Select behaviour below), and the existing Media Preview source badge (icon plus text label, see Platform icons below) stays where the detected platform is shown. Clear feedback for an invalid URL, an unsupported URL and an analysis failure stays (§5). No extra redirect or embed warning is added and no API change is requested: the backend `platform_hint` contract (ARCHITECTURE §45) is unchanged. This supersedes the UI requirements for the dropdown and for the manual-selection mismatch correction below; it does not supersede the API. Until it is implemented, the dropdown described below is the current UI.
+
+Current UI (superseded by the removal above): the New Download screen includes a platform dropdown.
 
 Default:
 
@@ -165,6 +169,8 @@ The backend should let `yt-dlp` determine the appropriate extractor.
 
 ## Manual selection
 
+UI part superseded by the planned v0.1 dropdown removal above (the `Use SoundCloud` correction example included); the backend hint behaviour stays as recorded in ARCHITECTURE §45.
+
 The user may explicitly select a platform.
 
 Manual selection acts as an override/hint rather than creating an entirely separate downloader implementation.
@@ -180,7 +186,7 @@ Detected platform: SoundCloud
 [ Use SoundCloud ]
 ```
 
-**Auto Select display (approved; implemented in M6.5-UI-AutoPlatform).** While the selection stays Auto Select and the current URL has a successful matching analysis, the native select's selected `auto` option reads `Auto Select — <backend detected_platform_label>`; the option value and the manual options are unchanged. The label is derived from the current result only: it disappears on a changed input, a pending or a failed analysis. It never becomes a manual override (the platform hint sent with a later analysis stays absent unless the user explicitly picks a platform).
+**Auto Select display (approved; implemented in M6.5-UI-AutoPlatform).** While the selection stays Auto Select and the current URL has a successful matching analysis, the native select's selected `auto` option reads `Auto Select — <backend detected_platform_label>`; the option value and the manual options are unchanged. The label is derived from the current result only: it disappears on a changed input, a pending or a failed analysis. It never becomes a manual override (the platform hint sent with a later analysis stays absent unless the user explicitly picks a platform). This display lives in the dropdown and goes away with the planned dropdown removal above; the Media Preview source badge remains.
 
 **Platform icons (approved for v0.1, timing: ARCHITECTURE §59 plan item 5; implemented in the Media Preview badge).**
 - Source (user-approved): the 10 Simple Icons SVGs from https://simpleicons.org, copied as local frontend assets (`frontend/src/assets/platforms`; no CDN, no dependency).
@@ -269,11 +275,17 @@ Save
 Library / Device
 ```
 
-**Single-item Audio / Video choice (approved; planned, not implemented).** For a single item, the top Audio / Video choice works like the collection one: only the source and output options of the selected type are shown.
+The `Select platform` step is removed by the planned v0.1 dropdown removal (§4); detection stays automatic.
+
+**YouTube Music default mode (approved user decision; v0.1; planned, not implemented; timing: ARCHITECTURE §59 plan item 10).** For a YouTube Music source, Audio is the default when an audio choice is available. Video stays selectable where the source offers it, and video quality options are shown only when Video is chosen (for a single item this relies on the single-item Audio / Video choice below).
+
+**Single-item Audio / Video choice (approved; planned, not implemented).** For a single item, the top Audio / Video choice works like the collection one: only the source and output options of the selected type are shown. It is a dependency of the same v0.1 UI package (ARCHITECTURE §59 plan item 10) for the conditional video quality visibility above; its approved behaviour is unchanged and it has no separate timetable.
 
 **New Download state across navigation (observed; draft restore approved; planned, not implemented).** The analysis, selection and job card are lost on tab navigation or F5. The Queue page (§17) restores access to jobs from the server but does not by itself solve this. Approved (user decision): a `sessionStorage`-based draft restore (K2) for New Download, **deferred to v0.2** (not v0.1, not part of Q2; not implemented). The technical sketch (only `analysis_id` plus minimal identifiers, safe clear on 410/expired) in ARCHITECTURE §59 stays a proposal, not an approved design. Approved condition: after a new analysis, the old job card may be cleared only once Queue actually delivers access to cancelled single-job Retry (§17; the history lives in Queue).
 
-**Remember last selection (approved for v0.1; planned, not implemented).** New Download remembers the user's last choices in the browser (`localStorage`); there is no server-side preference storage and Settings defaults stay fixed in v0.1. Only choice identifiers are kept, never raw URLs or full metadata. A remembered choice is applied only when it is still available for the current source; otherwise the default is used. This is separate from the draft restore above (v0.2); it stays v0.1 (ARCHITECTURE §59 plan item 6). Technical details in ARCHITECTURE §47.
+**Remember last selection (approved for v0.1; implemented in M6-LastSelection, user Compose smoke status: STATE.md).** New Download remembers the user's last choices in the browser (`localStorage`); there is no server-side preference storage and Settings defaults stay fixed in v0.1. Only choice identifiers are kept, never raw URLs or full metadata. A remembered choice is applied only when it is still available for the current source; otherwise the default is used. This is separate from the draft restore above (v0.2); it stays v0.1 (ARCHITECTURE §59 plan item 6). Technical details in ARCHITECTURE §47.
+
+**Remember last format selection switch (approved user decision; v0.2; planned, not implemented).** A browser-local Settings switch `Remember last format selection`, ON by default. ON keeps the remember-last-selection behaviour above; OFF starts each new analysis with the normal defaults. It is not a server-side setting. v0.1 keeps the current behaviour with no switch.
 
 ---
 
@@ -339,7 +351,7 @@ M6 decision (approved; planned, not implemented, except the WebM-contained Opus 
 
 Explicit conversion failure (approved; planned, not implemented): when the user explicitly selected a conversion output and that target cannot be produced, the job (or collection child) fails. The application never silently publishes or completes with the original in a different format. This is separate from the optional tag/artwork and `Original` remux fallback in §14.
 
-Single audio source selector (approved; deferred, not implemented): when Audio is selected for a single download, the UI shows a separate, compact source selector that is collapsed by default. Its default is `Best Available`, meaning the most preferred usable audio-only stream in yt-dlp's source ordering — not the first row shown on screen and not a cross-codec bitrate comparison. While collapsed it shows the selected codec and, when known, the approximate bitrate; when expanded it shows the available source options, and the user can change the source manually and return to automatic selection. The output format choice remains separate. Collection (playlist/album) behaviour is unchanged.
+Single audio source selector (approved; scheduled for v0.1 by user decision, timing: ARCHITECTURE §59 plan item 10; planned, not implemented): when Audio is selected for a single download, the UI shows a separate, compact source selector that is collapsed by default. Its default is `Best Available`, meaning the most preferred usable audio-only stream in yt-dlp's source ordering — not the first row shown on screen and not a cross-codec bitrate comparison. While collapsed it shows the selected codec and, when known, the approximate bitrate. When expanded, the available source choices are grouped by their available codec (for example Opus, AAC); each choice shows its source bitrate and estimated size when known, and the container is secondary information. The user can still change the source manually and return to automatic selection. The output format choice remains separate, and download and conversion behaviour is unchanged. Collection (playlist/album) behaviour is unchanged.
 
 ---
 
@@ -540,6 +552,8 @@ M6 decisions (approved; planned, not implemented). The M6.6 grouping/numbering r
 - No automatic title cleanup is applied (for example removing `Official Video`, `Live`, `Remastered`). The name is an explicit source track name or the source title, and the user can edit it manually.
 - Edit UI is a technical/UX design follow-up (M6.8).
 
+**M6.6 first subset (approved user decision; v0.2; planned, not implemented).** M6.6 stays v0.2. Its first subset applies only to App Library and only to new audio albums that are reliably identified; they use the `Artist/Album/Track` layout above. Ambiguous metadata and mixed lists keep the current layout. No tags or folders are invented, existing files are not moved, nothing is overwritten, and Plex paths are not changed by this subset. The existing M7 real Plex Music scan and its conditional smallest-layout follow-up if tags prove insufficient (ARCHITECTURE §59 plan item 8) stay unchanged. No design or timing is set here for `cover.jpg` or for the reliable-group heuristic.
+
 ---
 
 # 14. Music Metadata
@@ -569,7 +583,7 @@ M6.7 track artwork (approved; v0.1, user-moved to run after M7 Plex work and bef
 
 Alternative cover search (M6.9; approved; deferred to v0.2; not implemented): external search runs only when the user explicitly asks for it on the M6.8 selection screen, never automatically. The UI offers editable artist/album fields and searches an external catalog. Candidates are shown with source/release information and, where verifiable, resolution; the user still chooses the external candidate. High pixel size is not proof of the correct release. There is no silent search, selection, or replacement, and choosing a cover does not change other metadata on its own. A failed search or a missing cover never blocks the download. This is the last separate M6 sub-task and is not started: provider and rights terms must be clarified when M6.9 integration is reached; no new rights research or provider decision is made now.
 
-Order of work: M6.5 text tags (v0.1) → M7 Plex work (v0.1) → M6.7 track artwork (v0.1, after M7) → focused hardening and final gate (v0.1). Deferred to v0.2 and not withdrawn: M6.6 grouping decision and paths → M6.8 selection/editing → M6.9 user-triggered external search.
+Order of work: M6.5 text tags (v0.1) → M7 Plex work (v0.1) → M6.7 track artwork (v0.1, after M7) → v0.1 UI package (ARCHITECTURE §59 plan item 10; not metadata work) → focused hardening and final gate (v0.1). Deferred to v0.2 and not withdrawn: M6.6 grouping decision and paths → M6.8 selection/editing → M6.9 user-triggered external search.
 
 Library note: Mutagen is GPL-2.0-or-later. That is not a blocker for personal use; a distribution/project-license compatibility note remains open, and this is not a legal approval.
 
@@ -654,6 +668,8 @@ Required actions where appropriate:
 - **Clear History** replaces the old Remove / Clear Completed actions. There is no single history/job deletion and no per-job delete endpoint (user-settled). The full product decision is the Clear History block below.
 - **Inline History details close (approved and implemented presentation behavior; M6.5-UI-History-Close):** the inline History details panel has no `Close details` button; the History row's `Details` / `Hide details` button is the single toggle for it (keeps its focus and ARIA). `Close details` stays only on the top panel (Active job, or a History job whose row is not in the loaded list). Retry and error placement are unchanged; selection is superseded by the multiple History details rule below.
 - **Multiple History details (approved and implemented presentation behavior; M6.5-UI-History-Multi):** only History may have several inline details panels open at once; each opens and closes independently with its own row `Details` / `Hide details` toggle (no duplicate `Close details`), and each keeps its own Activity expanded state. Active keeps one upper panel with `Close details`; opening another Active job's details replaces it. When an open History job moves to Active after Retry (also when SSE or a refresh reports it), its details follow into the upper panel and replace the previous upper detail. A replaced Active detail is closed and does not come back by itself. A replaced History detail whose row is not loaded (the refresh fallback below) stays selected but hidden, keeping its Activity and expanded state; it returns inline when its row returns and is not put back on top when the new upper detail closes. The other open History details stay. When a refresh drops several open History rows and the upper panel is free, only the most recently opened of them is shown there with `Close details`; the others stay selected (also when the upper panel is occupied) and return inline when their row returns. Closing the upper panel, by hand or because the job no longer exists, does not bring up another hidden one until the next refresh; a returning row shows its still-open panel inline.
+- **History row source and date (approved user decision; v0.1; planned, not implemented; timing: ARCHITECTURE §59 plan item 10):** before `Details` is opened, a History row shows its source with the existing icon-plus-text source badge style (§4) only when the source is confidently known; a guessed badge is never shown. A successful download shows its completion date and time; failed and cancelled jobs show no downloaded date.
+- **Active/queued details in their own card (approved user decision; v0.1; planned, not implemented; timing: ARCHITECTURE §59 plan item 10):** `Details` on an active or queued job expands that job's own card instead of a duplicate upper panel while the card is present; this future inline placement supersedes only the upper-panel placement of Active details in the two implemented rules above, for that case. At most one active/queued detail is open at a time; History keeps its multiple inline details. When a job with open details moves to History, its details stay open with its History row where possible. Separate from that future placement, the implemented behaviour stays: the fallback that shows an open History job whose row is not loaded (and its capability is preserved), and the existing Retry transitions of a History detail; the existing Retry, Cancel and Activity controls are kept unchanged apart from their relocation with the details. Which one takes priority when an inline Active detail coexists with an open History detail whose row is missing is not decided here and stays open.
 - **Failed staging (approved):** Clear History also deletes the staging data of the failed jobs it clears. There is no automatic staging deletion at the moment of failure.
 - **Cancelled single Retry (approved; implemented in Q2; smoke status: STATE.md):** every cancelled single job — in history or cancelled while queued, including jobs cancelled before Q2 — gets an explicit Retry from Queue and New Download. A cancelled single job keeps its partial staging; Retry continues from it when a valid partial exists and the source supports it, otherwise it starts from scratch. Resumption happens only through an explicit user Retry, never automatically. A successful finish still removes the job staging; no partial post-processing output is ever published (ARCHITECTURE §20, §59).
 - **Partial failure (approved; supersedes the earlier open byte-estimate question):** when some jobs cannot be cleared, the result is a short `N jobs could not be deleted` summary plus Activity detail; no byte/space amounts are reported.
@@ -921,6 +937,7 @@ Current status (observed; user-transferred spec audit): the Settings page is an 
 - v0.1 delivers a read-only Settings page (S1) at the M7 opening, validated against the M7 target: it shows the effective Compose/environment values, which destinations are configured, and the stored startup write-check result. Viewing Settings never runs a new check and changes nothing, and S1 shows no probe result before the startup probe exists (not designed here).
 - At startup the application test-writes and deletes a small file in each configured target and staging folder. Success is silent; a failure shows a persistent banner. The result reflects permissions at that moment only and does not guarantee future writes.
 - Editable, saved settings (S2) are post-v0.1 (§33). Until then settings are changed through Compose/environment, and in-app defaults are fixed.
+- v0.2 adds a browser-local `Remember last format selection` switch (§6); it is stored in the browser, not a server setting and not S2.
 - An optional welcome screen is post-v0.1.
 
 ---
@@ -1079,9 +1096,8 @@ The v0.1 release target includes:
 - responsive web interface (basic phone usability; further mobile polish is v0.2)
 - basic mobile-friendly operation
 - Tailscale/private-network usage
-- platform dropdown
-- Auto Select default
-- manual platform override
+- ~~platform dropdown~~ and ~~manual platform override~~ — removed by the planned v0.1 dropdown removal (§4)
+- automatic platform detection (Auto Select) with the Media Preview source badge (§4)
 - URL analysis
 - yt-dlp-compatible sources
 - extractor failure messages
@@ -1138,7 +1154,7 @@ Do not implement these unless the product specification is deliberately revised:
 - scheduled downloads
 - subscription synchronization
 - Watch Later synchronization
-- browser extension
+- browser extension (Link Grab is v0.2; §33)
 - native iOS application
 - native Android application
 - Redis
@@ -1173,7 +1189,9 @@ YouTube
 and automatically populate the URL.
 
 ## Browser Extension
-Quickly send the current page/media URL to Downloader.
+Future idea beyond the first Link Grab scope below (not approved scope): quickly send the current page/media URL to Downloader.
+
+**Link Grab (approved user decision; v0.2; planned, not implemented).** First scope: one desktop browser, personal install. The extension sends the actual currently playing YouTube Music track to the Downloader preview. When that track cannot be determined, it does not silently send the album, mix or current tab instead; it reports that the track could not be determined. It never starts a download automatically. Acceptance: proven on a track playing inside an album or mix. No browser choice and no store publication commitment is made here.
 
 ## Plex API Integration
 Possible explicit library refresh/scan.
@@ -1229,7 +1247,7 @@ The terminal-like Activity view is optional supporting information, not the prim
 The product is considered functionally ready for v0.1 when a user can:
 
 1. Open Downloader from a phone or desktop browser over the private network.
-2. Leave Platform set to Auto Select.
+2. ~~Leave Platform set to Auto Select.~~ Rely on automatic platform detection (the manual dropdown is removed by the planned v0.1 UI package; §4).
 3. Paste a supported media URL.
 4. Analyze the URL successfully.
 5. See the detected media and source information.
@@ -1249,7 +1267,7 @@ The product is considered functionally ready for v0.1 when a user can:
 19. Explicitly delete a physical file after confirmation (Delete modal, checkbox ON; §21).
 20. Restart the Docker application without losing persistent Library state.
 
-Release gate: this functional readiness is complemented by a one-time v0.1 Release Security Hardening / Audit stage (ARCHITECTURE section 59), run after the v0.1 feature plan (ARCHITECTURE §59 plan items 1–9) and before final v0.1 release acceptance; unresolved validated Critical/Important security findings block the release.
+Release gate: this functional readiness is complemented by a one-time v0.1 Release Security Hardening / Audit stage (ARCHITECTURE section 59), run after the v0.1 feature plan (ARCHITECTURE §59 plan items 1–10) and before final v0.1 release acceptance; unresolved validated Critical/Important security findings block the release.
 
 ---
 
