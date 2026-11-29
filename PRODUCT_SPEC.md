@@ -470,6 +470,15 @@ The Library database may reference media stored in Plex without requiring duplic
 
 **Copy failure after a successful Plex write (approved user decision, M7-LibraryCopySpec).** When the copy is written successfully, it remains an actual additional physical copy. If the primary Plex write succeeds but the requested additional App Library copy cannot be written, the download completes with a user-visible warning; the Plex file and its single logical Library item are retained, and the missing App Library copy is not represented as present. This rule applies to single downloads and independently to each collection item.
 
+**Availability, cancellation and warning visibility (approved user decisions, M7-LibraryCopyPolicy).**
+
+- The `Keep a copy in App Library` checkbox is shown only when Plex Music or Plex Videos is selected. The backend rejects an API request that asks for the extra copy with App Library as the primary destination.
+- For a Plex job with the extra copy requested, if cancellation is requested after an item has already been published to Plex successfully, that item is finished and its App Library copy is attempted. This also applies to a single download that has already been published to Plex. Plex-only behaviour (no extra copy requested) is unchanged.
+- Collection scope (planned, not implemented): this is a narrow exception to the locked Parent Cancel contract (§17; ARCHITECTURE §19), which otherwise permits no child completion or catalog insert after a durable Parent Cancel. The exception applies ONLY to an extra-copy-requested Plex child that was successfully published to Plex before the cancellation; such a child may still complete, receive its catalog entry and have its App Library copy attempted. Parent Cancel cancels only still unsettled children not yet published to Plex; already failed children keep their states and reasons, and already completed children, their outputs and catalog entries stay immutable. Parent precedence, Retry, startup recovery, shutdown settlement and other jobs are unchanged. The durable Parent Cancel marker, child statuses and catalog references are affected only by this documented exception for an in-flight successful Plex publication; the history and Library read paths and the claim/progress/completion/settlement/Retry/recovery write paths are not changed by this decision record, and it introduces no new persistent field or runtime change.
+- When the extra copy cannot be written after a successful Plex write, the user-visible warning required above is shown in Activity; in a collection it identifies the affected item.
+
+The actual additional physical copy and the single logical Library item requirements above remain unchanged.
+
 ---
 
 # 12. Plex Behaviour
