@@ -13,7 +13,7 @@ Devam özeti; iş akışı `docs/WORKFLOW.md`.
 - M6-Q20 kapandı: Compose seçici/Ses PASS, Shorts 4/4, 1080×1920 doğrulandı; tavan dışı yedek otomatik PASS, uygun canlı kaynak yok, kullanıcı kapanışı onayladı. Katalog eşleşmesi (§16) gerekirse önce koleksiyonlarda.
 - Q3 `main`'de; deneysel dal M7'yi engellemiyor. Compose Q3 UI PASS: 18/20 önizleme, varsayılan ve iptaller dahil silme, restart sonrası eski önizleme reddi, Library katalog kaydı; düğme geometrisi ve oynatma denenmedi.
 - M7-StartupProbe kapandı (28 Kasım macOS Compose smoke PASS). M7-S1 hedefli kontroller ve review temiz.
-- M7-S1: 29 Kasım Fedora Compose 3/3 PASS. M7-PlexDownload: eşleşen ses/video hedefleri hazır; 1276 backend/1 skip, 324 frontend, lint/tip ve review temiz. Sırada Compose smoke, sonra Library ek kopya ve güvenli silme.
+- M7-S1: 29 Kasım Fedora Compose 3/3 PASS. M7-PlexDownload kapandı: 29 Kasım homelab Compose 4/4 PASS (tekil MP3, koleksiyon video 1/1, doğru Library hedefleri, mod değişimi); Plex taraması bekliyor. Sırada App Library ek kopya, sonra güvenli silme.
 - M7 sonrası v0.1: M6.7 yeni ses parçalarına gömülü kaynak görseli (ARCH §59); henüz başlanmadı.
 - M6.5-T2/T3 Fedora Compose PASS (Mutagen 1.48.1, MP3 etiket ve WAV); T3 hedefli 791 test/Ruff/mypy ve review PASS.
 - M6.5 metin etiketi Compose PASS: Opus/MP3 etiket 2/2, MP3 oynatma, WAV 2/2 uyarısız, Shorts 2/2 oynatma/sıra, ses iptal 1/2 → Retry 2/2 kopyasız. ARCH §14 probe başlığı notu should-fix.
