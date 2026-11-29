@@ -468,6 +468,8 @@ This option means an actual additional physical copy.
 
 The Library database may reference media stored in Plex without requiring duplication.
 
+**Copy failure after a successful Plex write (approved user decision, M7-LibraryCopySpec).** When the copy is written successfully, it remains an actual additional physical copy. If the primary Plex write succeeds but the requested additional App Library copy cannot be written, the download completes with a user-visible warning; the Plex file and its single logical Library item are retained, and the missing App Library copy is not represented as present. This rule applies to single downloads and independently to each collection item.
+
 ---
 
 # 12. Plex Behaviour
