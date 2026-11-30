@@ -1,5 +1,5 @@
 import type { UseQueryResult } from "@tanstack/react-query";
-import type { LibraryItem, LibraryMediaFile } from "../../api/library";
+import type { LibraryItem } from "../../api/library";
 import { formatDuration, formatFileSize } from "../new-download/format";
 import { platformLabel } from "../new-download/platforms";
 import {
@@ -11,30 +11,26 @@ import {
 } from "./display";
 
 /**
- * Record-only removal action (PRODUCT_SPEC §21, UI_DIRECTION §7): the
- * state lives in the page so a success can clear the selection and the
- * query caches; the detail renders it next to the loaded item only.
+ * The single item-level Delete entry (PRODUCT_SPEC §21, UI_DIRECTION §7):
+ * the dialog and both operations live in the page so a success can clear
+ * the selection and the query caches; the detail only opens the dialog
+ * and shows the catalog-only removal's pending/error state.
  */
-export interface LibraryRemoveAction {
-  /** True while the removal request is in flight. */
-  isPending: boolean;
+export interface LibraryDeleteAction {
   disabled: boolean;
-  /** Removal failure; the loaded item stays visible for a retry. */
-  error: Error | null;
-  /** Starts the record-only removal for the loaded item. */
-  onRemove: (item: LibraryItem) => void;
-  /** Re-runs the last failed removal. */
-  onRetry: () => void;
+  /** True while a confirmed catalog-only removal is in flight. */
+  removePending: boolean;
+  /** Catalog-only removal failure; the loaded item stays visible. */
+  removeError: Error | null;
+  /** Opens the Delete dialog for the loaded item. */
+  onOpen: (item: LibraryItem, trigger: HTMLButtonElement) => void;
+  /** Re-runs the last failed catalog-only (non-destructive) removal. */
+  onRemoveRetry: () => void;
 }
 
 interface LibraryDetailProps {
   query: UseQueryResult<LibraryItem>;
-  removeAction: LibraryRemoveAction;
-  deleteAction: {
-    disabled: boolean;
-    blockedCopyId: number | null;
-    onDelete: (item: LibraryItem, copy: LibraryMediaFile, trigger: HTMLButtonElement) => void;
-  };
+  deleteAction: LibraryDeleteAction;
 }
 
 function SourceUrl({ url }: { url: string | null }) {
@@ -51,12 +47,10 @@ function SourceUrl({ url }: { url: string | null }) {
 
 function LoadedDetail({
   item,
-  removeAction,
   deleteAction,
 }: {
   item: LibraryItem;
-  removeAction: LibraryRemoveAction;
-  deleteAction: LibraryDetailProps["deleteAction"];
+  deleteAction: LibraryDeleteAction;
 }) {
   // Nullable catalog fields render only when they carry information; raw
   // database ids stay out of the user-facing detail view.
@@ -146,15 +140,6 @@ function LoadedDetail({
                 <span className="library-copy-size">
                   {formatFileSize(copy.size_bytes) ?? "—"}
                 </span>
-                <button
-                  type="button"
-                  className="button-danger"
-                  aria-label={`Delete File: ${storageTypeLabel(copy.storage_type)} — ${copy.display_path ?? copy.path}`}
-                  disabled={deleteAction.disabled || deleteAction.blockedCopyId === copy.id}
-                  onClick={(event) => deleteAction.onDelete(item, copy, event.currentTarget)}
-                >
-                  Delete File
-                </button>
               </li>
             ))}
           </ul>
@@ -163,28 +148,30 @@ function LoadedDetail({
       <div className="library-detail-actions">
         <button
           type="button"
-          className="button-secondary"
-          disabled={removeAction.disabled}
-          onClick={() => removeAction.onRemove(item)}
+          className="button-danger"
+          aria-haspopup="dialog"
+          disabled={deleteAction.disabled}
+          onClick={(event) => deleteAction.onOpen(item, event.currentTarget)}
         >
-          {removeAction.isPending ? "Removing…" : "Remove from Library"}
+          {deleteAction.removePending ? "Removing…" : "Delete"}
         </button>
         <p className="muted-note">
-          Record only: removes this item from the Library. The file on disk
-          is not deleted.
+          Asks for confirmation. By default only the Library entry is
+          removed and the file on disk stays; a physical file is deleted
+          only when you turn on Also delete files and choose one copy.
         </p>
-        {removeAction.error != null && (
+        {deleteAction.removeError != null && (
           <div className="error-banner" role="alert">
             <p>
-              {removeAction.error instanceof Error && removeAction.error.message
-                ? `Could not remove from the Library: ${removeAction.error.message}`
+              {deleteAction.removeError instanceof Error && deleteAction.removeError.message
+                ? `Could not remove from the Library: ${deleteAction.removeError.message}`
                 : "Could not remove this item from the Library."}
             </p>
             <button
               type="button"
               className="button-secondary"
-              disabled={removeAction.disabled}
-              onClick={removeAction.onRetry}
+              disabled={deleteAction.disabled}
+              onClick={deleteAction.onRemoveRetry}
             >
               Retry
             </button>
@@ -200,7 +187,7 @@ function LoadedDetail({
  * loading, error+retry and loaded states; query identity is the selected
  * item id, so a pending response can never leak under a newer selection.
  */
-export function LibraryDetail({ query, removeAction, deleteAction }: LibraryDetailProps) {
+export function LibraryDetail({ query, deleteAction }: LibraryDetailProps) {
   return (
     <section className="library-detail" aria-label="Library item details">
       <header className="library-detail-header">
@@ -223,7 +210,7 @@ export function LibraryDetail({ query, removeAction, deleteAction }: LibraryDeta
             <button
               type="button"
               className="button-secondary"
-              disabled={removeAction.disabled}
+              disabled={deleteAction.disabled}
               onClick={() => void query.refetch()}
             >
               Retry
@@ -231,7 +218,7 @@ export function LibraryDetail({ query, removeAction, deleteAction }: LibraryDeta
           </div>
         </div>
       ) : (
-        <LoadedDetail item={query.data} removeAction={removeAction} deleteAction={deleteAction} />
+        <LoadedDetail item={query.data} deleteAction={deleteAction} />
       )}
     </section>
   );

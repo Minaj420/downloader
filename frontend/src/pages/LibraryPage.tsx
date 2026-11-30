@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
 import {
   LIBRARY_PAGE_SIZE,
   deleteLibraryFile,
@@ -16,6 +17,8 @@ import type {
 import { ApiRequestError } from "../api/client";
 import { storageTypeLabel } from "../features/library/display";
 import { LibraryDetail } from "../features/library/LibraryDetail";
+import { LibraryDeleteDialog } from "../features/library/LibraryDeleteDialog";
+import type { LibraryDeleteChoice } from "../features/library/LibraryDeleteDialog";
 import { LibraryTable } from "../features/library/LibraryTable";
 
 /** Mutation input: the catalog id to delete plus the title for messages. */
@@ -28,18 +31,122 @@ interface DeleteVariables extends RemoveVariables {
   copy: LibraryMediaFile;
 }
 
+/**
+ * Read-only reconciliation input: after a successful delete (`checkOnly`
+ * false) or as the safe follow-up to an unknown delete result (true).
+ */
+interface RefreshVariables extends DeleteVariables {
+  checkOnly: boolean;
+}
+
+/** One open Delete dialog; `key` makes every open start fresh. */
+interface DeleteDialogState extends RemoveVariables {
+  key: number;
+  /** Copies seen when the dialog opened; live detail data wins. */
+  copies: LibraryMediaFile[];
+  /** Retry of a server-confirmed retryable failure: its original copy. */
+  fixedCopyId: number | null;
+}
+
 const libraryOperationKey = ["library", "operation"];
 
+/**
+ * Exact Delete File outcomes (backend `_DELETE_ERROR_BODIES`, ARCHITECTURE
+ * §38) that guarantee no file and no catalog change. Only these may offer a
+ * destructive retry; any other or unknown code is never retried, even when
+ * flagged retryable.
+ */
+const SAFE_RETRY_OUTCOMES = new Map<string, number>([
+  ["media_file_target_changed", 409],
+  ["storage_delete_failed", 500],
+  ["database_busy", 503],
+  ["library_database_failed", 500],
+]);
+
+/** Exact refusals that also guarantee nothing changed (not retryable). */
+const KNOWN_REFUSALS = new Map<string, number>([
+  ["media_file_shared_path", 409],
+  ["media_file_reference_unverifiable", 409],
+  ["media_file_missing", 409],
+  ["media_file_invalid_target", 409],
+  ["media_file_not_found", 404],
+  ["library_item_not_found", 404],
+]);
+
+function isSafeRetry(error: unknown) {
+  return error instanceof ApiRequestError && error.retryable && SAFE_RETRY_OUTCOMES.get(error.code) === error.status;
+}
+
+/**
+ * Anything that is neither a safe retry nor a known refusal — a network
+ * rejection, an untyped or unknown response, or a catalog commit failure
+ * after the unlink — may already have deleted the file.
+ */
+function isUnknownOutcome(error: unknown) {
+  if (isSafeRetry(error)) return false;
+  return !(error instanceof ApiRequestError && !error.retryable && KNOWN_REFUSALS.get(error.code) === error.status);
+}
+
+/**
+ * Physical delete targets (item + copy id) whose result is unknown. Kept in
+ * memory for the QueryClient's lifetime — independent of the page, the last
+ * mutation, the selection and route remounts — so they are never
+ * re-dispatched. A later read that still lists the copy does not clear it:
+ * the file may already be gone. Nothing is persisted.
+ */
+const unresolvedDeleteTargets = new WeakMap<QueryClient, Set<string>>();
+
+function unresolvedTargets(client: QueryClient) {
+  let targets = unresolvedDeleteTargets.get(client);
+  if (!targets) {
+    targets = new Set();
+    unresolvedDeleteTargets.set(client, targets);
+  }
+  return targets;
+}
+
+function targetKey(itemId: string, copyId: number) {
+  return JSON.stringify([itemId, copyId]);
+}
+
+/**
+ * The original copy of a fixed physical retry, only from a settled
+ * successful read of exactly that item (`status` success and `fetchStatus`
+ * idle). TanStack keeps old data after a failed refetch, so retained data
+ * in an error, pending or fetching state is never used.
+ */
+function freshFixedCopy(
+  state: { status: string; fetchStatus: string; data: LibraryItem | undefined } | undefined,
+  itemId: string,
+  copyId: number,
+): LibraryMediaFile | null {
+  if (!state || state.status !== "success" || state.fetchStatus !== "idle" || state.data?.id !== itemId) return null;
+  return state.data.media_files.find((copy) => copy.id === copyId) ?? null;
+}
+
+function copyLabel(copy: LibraryMediaFile) {
+  return `${storageTypeLabel(copy.storage_type)} — ${copy.display_path ?? copy.path}`;
+}
+
 function deletedFileMessage(target: DeleteVariables) {
-  return `Deleted file for “${target.title}”: ${storageTypeLabel(target.copy.storage_type)} — ${target.copy.display_path ?? target.copy.path}.`;
+  return `Deleted file for “${target.title}”: ${copyLabel(target.copy)}.`;
+}
+
+function checkedStateMessage(target: DeleteVariables, item: LibraryItem | null) {
+  if (!item) return `“${target.title}” is no longer present in the Library.`;
+  if (item.media_files.some((copy) => copy.id === target.copy.id)) {
+    return `“${target.title}” still lists ${copyLabel(target.copy)}. It stays blocked from Delete File here because the file may already be gone.`;
+  }
+  return `“${target.title}” no longer lists ${copyLabel(target.copy)}.`;
 }
 
 /**
  * Library page (PRODUCT_SPEC §20–21, ARCHITECTURE §37): newest-first
  * paginated catalog list plus a detail panel for the selected item. The
  * API order is the display order; no client-side re-sorting. The detail's
- * Remove from Library action is record-only: it deletes the catalog entry,
- * never the physical media file.
+ * single Delete entry opens one dialog: by default it removes only the
+ * catalog entry; with `Also delete files` it deletes exactly one chosen
+ * physical copy. The two operations never chain or fall back.
  */
 export function LibraryPage() {
   const [offset, setOffset] = useState(0);
@@ -57,12 +164,14 @@ export function LibraryPage() {
   // second click or a newly mounted observer. Each QueryClient is isolated.
   const operationPending = () => queryClient.isMutating({ mutationKey: libraryOperationKey }) > 0;
   const mutationLock = useRef(false);
-  const [deleteTarget, setDeleteTarget] = useState<DeleteVariables | null>(null);
+  const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  const dialogOpenCount = useRef(0);
   const [deletedNotice, setDeletedNotice] = useState<string | null>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const deleteStatusRef = useRef<HTMLDivElement>(null);
   const deleteTrigger = useRef<HTMLButtonElement | null>(null);
   const restoreDeleteFocus = useRef(false);
+  const focusTriggerOnRemoveError = useRef(false);
   const pageHeadingRef = useRef<HTMLHeadingElement>(null);
   const shouldFocusPageHeading = useRef(false);
   const mounted = useRef(true);
@@ -79,7 +188,7 @@ export function LibraryPage() {
   // depend on a subscribed observer and are not guaranteed after unmount.
   const refreshMutation = useMutation({
     mutationKey: libraryOperationKey,
-    mutationFn: async (target: DeleteVariables) => {
+    mutationFn: async (target: RefreshVariables) => {
       const queryKey = ["library", "detail", target.itemId];
       const previous = queryClient.getQueryData<LibraryItem>(queryKey);
       try {
@@ -120,7 +229,10 @@ export function LibraryPage() {
         if (mounted.current) setSelectedItemId((selected) => selected === target.itemId ? null : selected);
         queryClient.removeQueries({ queryKey: ["library", "detail", target.itemId], exact: true });
       }
-      if (mounted.current) setDeletedNotice(`${deletedFileMessage(target)} ${item ? item.media_files.length ? "Other copies remain in the Library." : "The Library item has no physical copies recorded." : "The Library item is no longer present."}`);
+      if (!mounted.current) return;
+      setDeletedNotice(target.checkOnly
+        ? checkedStateMessage(target, item)
+        : `${deletedFileMessage(target)} ${item ? item.media_files.length ? "Other copies remain in the Library." : "The Library item has no physical copies recorded." : "The Library item is no longer present."}`);
     },
     onSettled: (_data, error) => {
       mutationLock.current = false;
@@ -130,9 +242,17 @@ export function LibraryPage() {
 
   const deleteMutation = useMutation({
     mutationKey: libraryOperationKey,
-    mutationFn: (target: DeleteVariables) => deleteLibraryFile(target.itemId, target.copy.id),
+    mutationFn: (target: DeleteVariables) => {
+      // Marked unresolved before dispatch; only a definite outcome clears it.
+      unresolvedTargets(queryClient).add(targetKey(target.itemId, target.copy.id));
+      return deleteLibraryFile(target.itemId, target.copy.id);
+    },
     retry: false,
+    onError: (error, target) => {
+      if (!isUnknownOutcome(error)) unresolvedTargets(queryClient).delete(targetKey(target.itemId, target.copy.id));
+    },
     onSuccess: async (_result, target) => {
+      unresolvedTargets(queryClient).delete(targetKey(target.itemId, target.copy.id));
       // Cancel pre-delete reads before updating every cached page: a late
       // background response must not resurrect the deleted copy.
       await queryClient.cancelQueries({ queryKey: ["library"] });
@@ -159,18 +279,18 @@ export function LibraryPage() {
       if (mounted.current) setDeletedNotice(deletedFileMessage(target));
       // mutateAsync rejects on GET failure, not on DELETE failure. Its own
       // error state offers a read-only retry; absorb rejection here.
-      await refreshMutation.mutateAsync(target).catch(() => undefined);
+      await refreshMutation.mutateAsync({ ...target, checkOnly: false }).catch(() => undefined);
     },
     onSettled: () => { mutationLock.current = false; },
   });
 
   useEffect(() => {
-    if (deleteTarget) cancelRef.current?.focus();
+    if (deleteDialog) cancelRef.current?.focus();
     else if (restoreDeleteFocus.current) {
       restoreDeleteFocus.current = false;
       deleteTrigger.current?.focus();
     }
-  }, [deleteTarget]);
+  }, [deleteDialog]);
   useEffect(() => {
     if (deleteMutation.isPending || deleteMutation.isError) deleteStatusRef.current?.focus();
     if (deletedNotice) pageHeadingRef.current?.focus();
@@ -209,6 +329,14 @@ export function LibraryPage() {
     onSettled: () => { mutationLock.current = false; },
   });
 
+  // A failed catalog-only removal confirmed from the dialog returns focus
+  // to the (re-enabled) Delete entry next to its error and Retry.
+  useEffect(() => {
+    if (!removeMutation.isError || !focusTriggerOnRemoveError.current) return;
+    focusTriggerOnRemoveError.current = false;
+    deleteTrigger.current?.focus();
+  }, [removeMutation.isError]);
+
   const pageNumber = offset / LIBRARY_PAGE_SIZE + 1;
 
   // Confirmation and either destructive request lock the selection context.
@@ -217,7 +345,7 @@ export function LibraryPage() {
   // handlers are guarded), so the request always settles against the same
   // selected item and page it started with — a reset cannot cancel an
   // in-flight request, so the context must simply not change under it.
-  const isRemoving = sharedPending > 0 || removeMutation.isPending || deleteMutation.isPending || refreshMutation.isPending || deleteTarget != null;
+  const isRemoving = sharedPending > 0 || removeMutation.isPending || deleteMutation.isPending || refreshMutation.isPending || deleteDialog != null;
 
   // While any page request is in flight the pagination controls sit in a
   // safe state (disabled), so rapid repeated clicks can never advance the
@@ -296,17 +424,9 @@ export function LibraryPage() {
     setSelectedItemId(itemId);
   };
 
-  const handleRemove = (item: LibraryItem) => {
-    if (operationPending() || mutationLock.current || isRemoving) return;
-    mutationLock.current = true;
-    deleteMutation.reset();
-    refreshMutation.reset();
-    setDeletedNotice(null);
-    removeMutation.mutate({ itemId: item.id, title: item.title });
-  };
-
-  // Retry re-runs the last removal with its original variables; the guard
-  // only fires when there is nothing to retry.
+  // Catalog-only retry is non-destructive: it re-runs the last removal with
+  // its original variables directly; the guard only fires when there is
+  // nothing to retry.
   const handleRemoveRetry = () => {
     if (!operationPending() && !mutationLock.current && !isRemoving && removeMutation.variables != null) {
       mutationLock.current = true;
@@ -314,31 +434,110 @@ export function LibraryPage() {
     }
   };
 
-  const handleDelete = (item: LibraryItem, copy: LibraryMediaFile, trigger: HTMLButtonElement) => {
+  // Classification of the last physical failure. Only an exact
+  // server-confirmed no-change outcome offers a destructive retry; an
+  // unknown result is guarded for the client's lifetime (see
+  // unresolvedDeleteTargets); a known refusal is not offered again while
+  // its error is shown.
+  const deleteTarget = deleteMutation.variables;
+  const unresolved = unresolvedTargets(queryClient);
+  const isUnresolved = (itemId: string, copyId: number) => unresolved.has(targetKey(itemId, copyId));
+  const deleteOutcomeUnknown = deleteMutation.isError && isUnknownOutcome(deleteMutation.error);
+  const physicalRetryable = deleteMutation.isError && isSafeRetry(deleteMutation.error) &&
+    deleteTarget != null && !isUnresolved(deleteTarget.itemId, deleteTarget.copy.id);
+  const refusedCopy = deleteMutation.isError && !isSafeRetry(deleteMutation.error) ? deleteTarget ?? null : null;
+  const isBlockedTarget = (itemId: string, copyId: number) =>
+    isUnresolved(itemId, copyId) || (refusedCopy?.itemId === itemId && refusedCopy.copy.id === copyId);
+
+  const openDeleteDialog = (target: RemoveVariables, copies: LibraryMediaFile[], fixedCopyId: number | null) => {
+    dialogOpenCount.current += 1;
+    setDeleteDialog({ ...target, key: dialogOpenCount.current, copies, fixedCopyId });
+  };
+
+  // Opening (and cancelling) changes no other state: an earlier notice or
+  // an unresolved read-only refresh and its Retry stay as they were.
+  const handleOpenDelete = (item: LibraryItem, trigger: HTMLButtonElement) => {
     if (operationPending() || mutationLock.current || isRemoving || item.id !== selectedItemId) return;
-    if (deleteMutation.variables?.copy.id === copy.id && deleteMutation.isError &&
-        !(deleteMutation.error instanceof ApiRequestError && deleteMutation.error.retryable)) return;
     deleteTrigger.current = trigger;
-    removeMutation.reset();
-    setRemovedNotice(null);
+    openDeleteDialog({ itemId: item.id, title: item.title }, item.media_files.map((copy) => ({ ...copy })), null);
+  };
+
+  // Retry of a server-confirmed retryable failure opens a confirmation
+  // fixed to the original item/copy; it still needs a fresh confirmation.
+  const handleDeleteRetry = (trigger: HTMLButtonElement) => {
+    if (operationPending() || mutationLock.current || isRemoving || !deleteTarget || !physicalRetryable ||
+        deleteTarget.itemId !== selectedItemId) return;
+    deleteTrigger.current = trigger;
+    openDeleteDialog({ itemId: deleteTarget.itemId, title: deleteTarget.title }, [], deleteTarget.copy.id);
+  };
+
+  // Read-only follow-up to an unknown result: one GET of the item, never a
+  // DELETE. Its answer never unblocks the target.
+  const handleDeleteCheck = () => {
+    if (operationPending() || mutationLock.current || isRemoving || !deleteTarget || !deleteOutcomeUnknown) return;
+    mutationLock.current = true;
     setDeletedNotice(null);
-    refreshMutation.reset();
-    setDeleteTarget({ itemId: item.id, title: item.title, copy: { ...copy } });
+    void refreshMutation.mutateAsync({ ...deleteTarget, checkOnly: true }).catch(() => undefined);
   };
 
   const cancelDelete = () => {
     if (mutationLock.current) return;
     restoreDeleteFocus.current = true;
-    setDeleteTarget(null);
+    setDeleteDialog(null);
   };
 
-  const confirmDelete = () => {
-    if (operationPending() || mutationLock.current || !deleteTarget || deleteTarget.itemId !== selectedItemId) return;
+  // Exactly one request per confirmation: catalog-only removal or the one
+  // chosen copy's Delete File, never both and never a fallback. A blocked
+  // physical target, or a retry choice other than its fixed copy, sends
+  // nothing.
+  const confirmDelete = (choice: LibraryDeleteChoice) => {
+    if (operationPending() || mutationLock.current || !deleteDialog || deleteDialog.itemId !== selectedItemId) return;
+    if (choice.kind === "catalog" && deleteDialog.fixedCopyId != null) return;
+    if (choice.kind === "file" && (isBlockedTarget(deleteDialog.itemId, choice.copy.id) ||
+        (deleteDialog.fixedCopyId != null && choice.copy.id !== deleteDialog.fixedCopyId))) return;
+    // A fixed retry re-reads the detail query state at click time (the
+    // rendered observer state may lag): only a settled successful read of
+    // this item that still lists the original copy may dispatch.
+    let fixedCopy: LibraryMediaFile | null = null;
+    if (deleteDialog.fixedCopyId != null) {
+      fixedCopy = freshFixedCopy(queryClient.getQueryState<LibraryItem>(["library", "detail", deleteDialog.itemId]), deleteDialog.itemId, deleteDialog.fixedCopyId);
+      if (!fixedCopy || choice.kind !== "file") return;
+    }
     mutationLock.current = true;
-    const target = deleteTarget;
-    setDeleteTarget(null);
-    deleteMutation.mutate(target);
+    const target = { itemId: deleteDialog.itemId, title: deleteDialog.title };
+    setDeleteDialog(null);
+    setRemovedNotice(null);
+    setDeletedNotice(null);
+    if (choice.kind === "catalog") {
+      deleteMutation.reset();
+      focusTriggerOnRemoveError.current = true;
+      removeMutation.mutate(target);
+    } else {
+      removeMutation.reset();
+      deleteMutation.mutate({ ...target, copy: fixedCopy ? { ...fixedCopy } : choice.copy });
+    }
   };
+
+  // Live detail data wins over the open-time snapshot. A fixed retry uses
+  // only a settled successful detail read: data retained after a failed
+  // (for example 404) or still-running refetch is not fresh, and a copy the
+  // detail no longer shows is never added back.
+  let dialogCopies: LibraryMediaFile[] = [];
+  let dialogBlocked = new Set<number>();
+  if (deleteDialog) {
+    if (deleteDialog.fixedCopyId != null) {
+      const fixed = freshFixedCopy(
+        { status: detailQuery.status, fetchStatus: detailQuery.fetchStatus, data: detailQuery.data },
+        deleteDialog.itemId,
+        deleteDialog.fixedCopyId,
+      );
+      dialogCopies = fixed ? detailQuery.data?.media_files ?? [] : [];
+    } else {
+      dialogCopies = detailQuery.data?.id === deleteDialog.itemId ? detailQuery.data.media_files : deleteDialog.copies;
+    }
+    const dialogItemId = deleteDialog.itemId;
+    dialogBlocked = new Set(dialogCopies.filter((copy) => isBlockedTarget(dialogItemId, copy.id)).map((copy) => copy.id));
+  }
 
   const items = listQuery.data?.items ?? [];
   // The pagination shell never unmounts once the user is paging: on any
@@ -365,7 +564,9 @@ export function LibraryPage() {
       {refreshMutation.isPending && <p role="status">Refreshing Library state…</p>}
       {refreshMutation.isError && (
         <div className="error-banner" role="alert">
-          <p>The file was deleted, but the current Library state could not be verified. {refreshMutation.error.message}</p>
+          <p>{refreshMutation.variables?.checkOnly
+            ? "The current Library state could not be checked."
+            : "The file was deleted, but the current Library state could not be verified."} {refreshMutation.error.message}</p>
           <button type="button" className="button-secondary" disabled={isRemoving} onClick={() => {
             if (operationPending() || mutationLock.current || isRemoving || !refreshMutation.variables) return;
             mutationLock.current = true;
@@ -373,30 +574,34 @@ export function LibraryPage() {
           }}>Retry Library refresh</button>
         </div>
       )}
-      {deleteTarget && (
-        <section className="library-detail-body" aria-labelledby="delete-file-confirm-title"
-          onKeyDown={(event) => { if (event.key === "Escape") cancelDelete(); }}>
-          <h3 id="delete-file-confirm-title">Confirm Delete File</h3>
-          <p>Delete the physical file on disk for “{deleteTarget.title}”?</p>
-          <p className="library-path">{storageTypeLabel(deleteTarget.copy.storage_type)} — {deleteTarget.copy.display_path ?? deleteTarget.copy.path}</p>
-          <p>This permanently deletes only the selected physical copy and its catalog record. If this is the last copy when deleted, the Library item will also be removed.</p>
-          <button ref={cancelRef} type="button" className="button-secondary" onClick={cancelDelete}>Cancel</button>
-          <button type="button" className="button-danger" onClick={confirmDelete}>Confirm Delete File</button>
-        </section>
+      {deleteDialog && (
+        <LibraryDeleteDialog
+          key={deleteDialog.key}
+          title={deleteDialog.title}
+          copies={dialogCopies}
+          blockedCopyIds={dialogBlocked}
+          fixedCopyId={deleteDialog.fixedCopyId}
+          cancelRef={cancelRef}
+          onCancel={cancelDelete}
+          onConfirm={confirmDelete}
+        />
       )}
       {((deleteMutation.isPending && !deletedNotice) || deleteMutation.isError) && (
         <div ref={deleteStatusRef} tabIndex={-1} className={deleteMutation.isError ? "error-banner" : "muted-note"}
           role={deleteMutation.isError ? "alert" : "status"}>
           {deleteMutation.isPending ? "Deleting selected file…" : <>
             <p>Could not complete Delete File: {deleteMutation.error?.message}</p>
-            {deleteMutation.error instanceof ApiRequestError && deleteMutation.error.code === "media_file_catalog_commit_failed" &&
-              <p>The physical file was deleted, but the catalog is out of sync. The displayed catalog has not been changed.</p>}
-            {deleteMutation.error instanceof ApiRequestError && deleteMutation.error.retryable &&
-              <button type="button" className="button-secondary" disabled={isRemoving} onClick={(event) => {
-                if (operationPending() || mutationLock.current || isRemoving || !deleteMutation.variables) return;
-                deleteTrigger.current = event.currentTarget;
-                setDeleteTarget(deleteMutation.variables);
-              }}>Retry Delete File</button>}
+            {deleteOutcomeUnknown && <>
+              <p>{deleteMutation.error instanceof ApiRequestError && deleteMutation.error.code === "media_file_catalog_commit_failed"
+                ? "The physical file was deleted, but the catalog is out of sync. The displayed catalog has not been changed."
+                : "The result is unknown: the file may already have been deleted."}</p>
+              <p>This copy will not be deleted again from here. You can check the current Library state instead; that only reads it.</p>
+              <button type="button" className="button-secondary" disabled={isRemoving}
+                onClick={handleDeleteCheck}>Check Library state</button>
+            </>}
+            {physicalRetryable &&
+              <button type="button" className="button-secondary" disabled={isRemoving}
+                onClick={(event) => handleDeleteRetry(event.currentTarget)}>Retry Delete File</button>}
           </>}
         </div>
       )}
@@ -471,15 +676,10 @@ export function LibraryPage() {
           query={detailQuery}
           deleteAction={{
             disabled: isRemoving,
-            blockedCopyId: deleteMutation.isError && !(deleteMutation.error instanceof ApiRequestError && deleteMutation.error.retryable) ? deleteMutation.variables?.copy.id ?? null : null,
-            onDelete: handleDelete,
-          }}
-          removeAction={{
-            isPending: removeMutation.isPending,
-            disabled: isRemoving,
-            error: removeMutation.error,
-            onRemove: handleRemove,
-            onRetry: handleRemoveRetry,
+            removePending: removeMutation.isPending,
+            removeError: removeMutation.error,
+            onOpen: handleOpenDelete,
+            onRemoveRetry: handleRemoveRetry,
           }}
         />
       )}

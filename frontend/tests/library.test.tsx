@@ -110,6 +110,13 @@ function errorResponse(message: string, status = 503): Response {
   }, status);
 }
 
+// A typed Delete File outcome that guarantees nothing changed (safe retry).
+function busyResponse(message = "The library database is busy; nothing was changed. Try again shortly."): Response {
+  return jsonResponse({ error: { code: "database_busy", message, retryable: true } }, 503);
+}
+
+const SAMPLE_COPY = "App Library — /library/video/Sample.mp4";
+
 async function openLibraryPage() {
   render(<App />);
   const user = userEvent.setup();
@@ -504,11 +511,31 @@ describe("LibraryPage Delete File", () => {
     };
   }
 
+  async function openDialog(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    return screen.getByRole("dialog");
+  }
+
+  // Turns on Also delete files and makes sure exactly the given copy is
+  // chosen (a sole copy is chosen automatically, several never are).
+  async function choosePhysical(user: ReturnType<typeof userEvent.setup>, copy = SAMPLE_COPY) {
+    const dialog = await openDialog(user);
+    await user.click(within(dialog).getByRole("checkbox", { name: "Also delete files" }));
+    const radio = within(dialog).getByRole("radio", { name: copy });
+    if (!(radio as HTMLInputElement).checked) await user.click(radio);
+    expect(radio).toBeChecked();
+    return dialog;
+  }
+
   async function confirmTarget(id: string) {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: id }));
-    await user.click(await screen.findByRole("button", { name: "Delete File: App Library — /library/video/Sample.mp4" }));
+    await choosePhysical(user);
     return user;
+  }
+
+  function deleteUrls(fetchMock: ReturnType<typeof stubRoutes>) {
+    return fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE").map(([url]) => String(url));
   }
 
   it.each([false, true])("updates every shared cache without mounted observers, while another QueryClient stays isolated (last copy=%s)", async (lastCopy) => {
@@ -518,7 +545,7 @@ describe("LibraryPage Delete File", () => {
     const pending = deferred<Response>();
     state.setDeleteResponse(() => pending.promise);
     const user = await confirmTarget(id);
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     await screen.findByText("Deleting selected file…");
     state.view.unmount();
     const isolated = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -526,7 +553,7 @@ describe("LibraryPage Delete File", () => {
     const select = await screen.findByRole("button", { name: id });
     expect(select).toBeEnabled();
     await user.click(select);
-    expect(await screen.findByRole("button", { name: "Remove from Library" })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "Delete" })).toBeEnabled();
     await act(async () => { pending.resolve(noContentResponse()); });
     await waitFor(() => expect(state.client.isMutating({ mutationKey: ["library", "operation"] })).toBe(0));
     expect(state.client.getQueryData<LibraryListResult>(state.otherPageKey)?.items.flatMap((item) => item.media_files.map((copy) => copy.id))).toEqual(lastCopy ? [] : [2]);
@@ -549,10 +576,13 @@ describe("LibraryPage Delete File", () => {
     // Background detail refresh while confirmation is open changes 1→2 or
     // 2→1. The target identity stays fixed, not the consequence snapshot.
     await act(async () => { await state.client.refetchQueries({ queryKey: ["library", "detail", id] }); });
-    const confirmation = screen.getByRole("region", { name: "Confirm Delete File" });
+    const confirmation = screen.getByRole("dialog");
     expect(confirmation).toHaveTextContent("If this is the last copy when deleted");
     expect(confirmation).not.toHaveTextContent("Other copies and the Library item will remain");
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    // The live copy list changed, but the explicit target did not.
+    await waitFor(() => expect(within(confirmation).getAllByRole("radio")).toHaveLength(count === 1 ? 2 : 1));
+    expect(within(confirmation).getByRole("radio", { name: SAMPLE_COPY })).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     await screen.findByText(count === 1 ? /Other copies remain in the Library/ : /Library item is no longer present/);
     const cached = state.client.getQueryData<LibraryListResult>(state.otherPageKey);
     if (count === 1) {
@@ -567,6 +597,7 @@ describe("LibraryPage Delete File", () => {
       expect(screen.queryByRole("button", { name: id })).not.toBeInTheDocument();
     }
     expect(state.deletes()).toBe(1);
+    expect(deleteUrls(state.fetchMock)).toEqual([`/api/v1/library/${id}/media-files/1`]);
     state.client.clear();
   });
 
@@ -576,7 +607,7 @@ describe("LibraryPage Delete File", () => {
     const user = await confirmTarget(id);
     const pending = deferred<Response>();
     state.setReadResponse(() => pending.promise);
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     const notice = await screen.findByText(/Deleted file for “refresh-failure-item”/);
     await screen.findByText("Refreshing Library state…");
     expect(notice).not.toHaveTextContent(/last copy|other copies|no longer present/i);
@@ -584,7 +615,7 @@ describe("LibraryPage Delete File", () => {
     expect(screen.queryByText("/library/video/Sample.mp4")).not.toBeInTheDocument();
     // Even a sole copy initially only loses its copy, not its entire row.
     expect(state.client.getQueryData<LibraryListResult>(state.otherPageKey)?.items[0].media_files).toEqual([]);
-    for (const name of [id, "Next", "Remove from Library"]) {
+    for (const name of [id, "Next", "Delete"]) {
       const button = screen.getByRole("button", { name });
       expect(button).toBeDisabled();
       fireEvent.click(button);
@@ -593,6 +624,13 @@ describe("LibraryPage Delete File", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("The file was deleted, but the current Library state could not be verified");
     expect(screen.queryByText(/Could not complete Delete File/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry Delete File" })).not.toBeInTheDocument();
+    // Opening and cancelling the Delete dialog keeps the unresolved
+    // read-only refresh, its notice and its Retry.
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("The file was deleted, but the current Library state could not be verified");
+    expect(screen.getByText(/Deleted file for “refresh-failure-item”/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete" })).toHaveFocus();
     const retryRead = deferred<Response>();
     state.setReadResponse(() => retryRead.promise);
     const retry = screen.getByRole("button", { name: "Retry Library refresh" });
@@ -612,22 +650,29 @@ describe("LibraryPage Delete File", () => {
     const id = "retry-changed-detail";
     const second = mediaFile({ id: 2, display_path: "/retry-other.mp4" });
     const state = reconciliationSetup(id, [mediaFile()]);
-    state.setDeleteResponse(() => errorResponse("Busy"));
+    state.setDeleteResponse(() => busyResponse("Busy"));
     const user = await confirmTarget(id);
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     await screen.findByRole("button", { name: "Retry Delete File" });
     state.setCopies([mediaFile(), second]);
     await act(async () => { await state.client.refetchQueries({ queryKey: ["library", "detail", id] }); });
     await user.click(screen.getByRole("button", { name: "Retry Delete File" }));
-    const confirmation = screen.getByRole("region", { name: "Confirm Delete File" });
+    const confirmation = screen.getByRole("dialog");
+    // Fixed to the original copy even though several now exist: no copy
+    // choice and no catalog-only option.
+    expect(within(confirmation).queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(within(confirmation).queryByRole("radio")).not.toBeInTheDocument();
+    expect(confirmation).toHaveTextContent(SAMPLE_COPY);
+    expect(confirmation).not.toHaveTextContent("/retry-other.mp4");
     expect(confirmation).toHaveTextContent("If this is the last copy when deleted");
     expect(confirmation).not.toHaveTextContent("This is the last copy:");
-    expect(confirmation).toHaveTextContent("App Library — /library/video/Sample.mp4");
+    expect(confirmation).toHaveTextContent("Other copies are not deleted and stay in the Library.");
     expect(state.deletes()).toBe(1);
     state.setDeleteResponse(noContentResponse);
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     await screen.findByText(/Other copies remain in the Library/);
     expect(state.deletes()).toBe(2);
+    expect(deleteUrls(state.fetchMock)).toEqual([1, 2].map(() => `/api/v1/library/${id}/media-files/1`));
     expect(screen.getByLabelText("Library item details")).toHaveTextContent("/retry-other.mp4");
     state.client.clear();
   });
@@ -639,7 +684,7 @@ describe("LibraryPage Delete File", () => {
     const user = await confirmTarget(id);
     const oldRead = deferred<Response>();
     state.setReadResponse(() => oldRead.promise);
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     await screen.findByText("Refreshing Library state…");
     state.view.unmount();
     state.setReadResponse(null);
@@ -696,9 +741,8 @@ describe("LibraryPage Delete File", () => {
     });
     const user = await openLibraryPage();
     await user.click(await screen.findByRole("button", { name: id }));
-    await screen.findByRole("button", { name: "Delete File: App Library — /library/video/Sample.mp4" });
-    await user.click(screen.getByRole("button", { name: "Delete File: App Library — /library/video/Sample.mp4" }));
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    await choosePhysical(user);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     await screen.findByText("Deleting selected file…");
     await user.click(screen.getByRole("link", { name: "New Download" }));
     await user.click(screen.getByRole("link", { name: "Library" }));
@@ -728,7 +772,7 @@ describe("LibraryPage Delete File", () => {
     } else {
       await user.click(screen.getByRole("button", { name: id }));
       expect(await screen.findByLabelText("Library item details")).toHaveTextContent("Router authoritative artist");
-      expect(screen.getByRole("button", { name: "Remove from Library" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
     }
     expect(deletes).toBe(1);
   });
@@ -749,6 +793,7 @@ describe("LibraryPage Delete File", () => {
         return jsonResponse(page(current.media_files.length ? [current, listItem({ id: "untouched", title: "Untouched Item" })] : [listItem({ id: "untouched", title: "Untouched Item" })], { has_more: true }));
       }
       if (url === `/api/v1/library/${encodeURIComponent(options.id)}`) return current.media_files.length ? jsonResponse(current) : errorResponse("Item not found", 404);
+      if (url === "/api/v1/library/untouched") return jsonResponse(libraryItem({ id: "untouched", title: "Untouched Item" }));
       if (init?.method === "DELETE" && url.startsWith(`/api/v1/library/${encodeURIComponent(options.id)}/media-files/`)) {
         deletes += 1;
         const result = options.response?.() ?? noContentResponse();
@@ -769,47 +814,92 @@ describe("LibraryPage Delete File", () => {
   async function select(id: string) {
     const user = await openLibraryPage();
     await user.click(await screen.findByRole("button", { name: id }));
-    await screen.findByRole("button", { name: /Delete File:/ });
+    await screen.findByRole("button", { name: "Delete" });
     return user;
   }
 
-  it("requires explicit keyboard confirmation, identifies the copy, and Cancel/Escape send nothing and restore focus", async () => {
-    const { deletes } = setup({ id: "confirm-item", copies: [mediaFile({ display_path: null, path: "relative/target.mp4" })] });
+  it("offers one keyboard-accessible Delete dialog that opens fresh; Cancel/Escape send nothing and restore focus; a sole copy is chosen only when enabled", async () => {
+    const { deletes, fetchMock } = setup({ id: "confirm-item", copies: [mediaFile({ display_path: null, path: "relative/target.mp4" })] });
     const user = await select("confirm-item");
-    const trigger = screen.getByRole("button", { name: "Delete File: App Library — relative/target.mp4" });
+    // One item-level entry; no per-copy or separate unconfirmed actions.
+    expect(screen.queryByRole("button", { name: /Delete File/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Remove from Library" })).not.toBeInTheDocument();
+    const trigger = screen.getByRole("button", { name: "Delete" });
     trigger.focus();
     await user.keyboard("{Enter}");
-    const confirmation = screen.getByRole("region", { name: "Confirm Delete File" });
-    expect(confirmation).toHaveTextContent("confirm-item");
-    expect(confirmation).toHaveTextContent("App Library — relative/target.mp4");
-    expect(confirmation).toHaveTextContent("physical file on disk");
-    expect(confirmation).toHaveTextContent("last copy");
-    expect(confirmation).toHaveTextContent("catalog record");
+    let dialog = screen.getByRole("dialog", { name: "Delete “confirm-item”" });
+    expect(within(dialog).getByRole("checkbox", { name: "Also delete files" })).not.toBeChecked();
+    expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+    expect(dialog).toHaveTextContent("The file on disk is not deleted");
     expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
     await user.keyboard("{Enter}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
     expect(deletes()).toBe(0);
+    // Turn the physical option on, then Escape: still nothing is sent.
     await user.keyboard("{Enter}");
+    await user.tab({ shift: true });
+    expect(screen.getByRole("checkbox", { name: "Also delete files" })).toHaveFocus();
+    await user.keyboard(" ");
+    expect(screen.getByRole("radio", { name: "App Library — relative/target.mp4" })).toBeChecked();
     await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
-    expect(deletes()).toBe(0);
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+    // Reopening starts fresh with the option OFF and no copy chosen.
     await user.keyboard("{Enter}");
+    dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("checkbox", { name: "Also delete files" })).not.toBeChecked();
+    expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+    await user.tab({ shift: true });
+    await user.keyboard(" ");
+    expect(dialog).toHaveTextContent("App Library — relative/target.mp4");
+    expect(dialog).toHaveTextContent("physical file on disk");
+    expect(dialog).toHaveTextContent("last copy");
+    expect(dialog).toHaveTextContent("catalog record");
+    expect(dialog).not.toHaveTextContent("Other copies");
     await user.tab();
-    expect(screen.getByRole("button", { name: "Confirm Delete File" })).toHaveFocus();
+    expect(within(dialog).getByRole("radio")).toHaveFocus();
+    await user.tab();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Confirm Delete" })).toHaveFocus();
+    expect(deletes()).toBe(0);
     await user.keyboard("{Enter}");
     await screen.findByText(/Deleted file for “confirm-item”/);
     expect(deletes()).toBe(1);
+    expect(deleteUrls(fetchMock)).toEqual(["/api/v1/library/confirm-item/media-files/1"]);
+    expect(fetchMock.mock.calls.find(([, init]) => init?.method === "DELETE")?.[1]?.body).toBeUndefined();
   });
 
-  it("removes only the chosen copy immediately and preserves the item and other copy", async () => {
+  it("never preselects among several copies, clears the choice when turned off, and deletes only the explicitly chosen copy ID", async () => {
     const refresh = deferred<Response>();
-    setup({ id: "two-copy-item", copies: [mediaFile(), mediaFile({ id: 22, storage_type: "plex_video", display_path: "/plex/second.mp4" })], refreshedList: refresh.promise });
-    const user = await openLibraryPage();
-    await user.click(await screen.findByRole("button", { name: "two-copy-item" }));
-    await user.click(await screen.findByRole("button", { name: "Delete File: Plex Videos — /plex/second.mp4" }));
-    expect(screen.getByRole("region", { name: "Confirm Delete File" })).toHaveTextContent("If this is the last copy when deleted");
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    const { fetchMock } = setup({ id: "two-copy-item", copies: [mediaFile(), mediaFile({ id: 22, storage_type: "plex_video", display_path: "/plex/second.mp4" })], refreshedList: refresh.promise });
+    const user = await select("two-copy-item");
+    const dialog = await openDialog(user);
+    const checkbox = within(dialog).getByRole("checkbox", { name: "Also delete files" });
+    const confirm = within(dialog).getByRole("button", { name: "Confirm Delete" });
+    await user.click(checkbox);
+    const radios = within(dialog).getAllByRole("radio");
+    expect(radios).toHaveLength(2);
+    for (const radio of radios) expect(radio).not.toBeChecked();
+    expect(dialog).toHaveTextContent("Choose the one physical copy to delete.");
+    expect(dialog).toHaveTextContent("Other copies are not deleted and stay in the Library.");
+    // No selection means no confirm, not a catalog-only fallback.
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    await user.click(within(dialog).getByRole("radio", { name: "Plex Videos — /plex/second.mp4" }));
+    expect(confirm).toBeEnabled();
+    await user.click(checkbox);
+    expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+    await user.click(checkbox);
+    for (const radio of within(dialog).getAllByRole("radio")) expect(radio).not.toBeChecked();
+    expect(confirm).toBeDisabled();
+    expect(deleteUrls(fetchMock)).toEqual([]);
+    await user.click(within(dialog).getByRole("radio", { name: "Plex Videos — /plex/second.mp4" }));
+    expect(dialog).toHaveTextContent("If this is the last copy when deleted");
+    await user.click(confirm);
     const notice = await screen.findByText(/Deleted file for “two-copy-item”/);
+    expect(deleteUrls(fetchMock)).toEqual(["/api/v1/library/two-copy-item/media-files/22"]);
     expect(notice).toHaveAttribute("role", "status");
     expect(screen.queryByText("/plex/second.mp4")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Library item details")).toHaveTextContent("/library/video/Sample.mp4");
@@ -822,18 +912,21 @@ describe("LibraryPage Delete File", () => {
     const pending = deferred<Response>();
     const { deletes, fetchMock } = setup({ id: "pending-file-item", response: () => pending.promise });
     const user = await select("pending-file-item");
-    await user.click(screen.getByRole("button", { name: /Delete File:/ }));
-    const submit = screen.getByRole("button", { name: "Confirm Delete File" });
+    await choosePhysical(user);
+    const submit = screen.getByRole("button", { name: "Confirm Delete" });
     act(() => { fireEvent.click(submit); fireEvent.click(submit); });
     const status = await screen.findByText("Deleting selected file…");
     expect(status).toHaveAttribute("role", "status");
     expect(status).toHaveFocus();
-    for (const name of ["pending-file-item", "Untouched Item", "Next", "Previous", "Remove from Library", /Delete File:/]) {
+    for (const name of ["pending-file-item", "Untouched Item", "Next", "Previous", "Delete"]) {
       const button = screen.getByRole("button", { name });
       expect(button).toBeDisabled();
       fireEvent.click(button);
     }
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(deletes()).toBe(1);
+    // No mixed dispatch: the physical path never also removes the catalog.
+    expect(deleteUrls(fetchMock)).toEqual(["/api/v1/library/pending-file-item/media-files/1"]);
     expect(fetchMock.mock.calls.some(([url]) => url === "/api/v1/library/untouched" || String(url).includes("offset=50"))).toBe(false);
     await act(async () => { pending.resolve(noContentResponse()); });
     const notice = await screen.findByText(/Deleted file for “pending-file-item”/);
@@ -843,71 +936,260 @@ describe("LibraryPage Delete File", () => {
     expect(screen.getByRole("heading", { name: "Page 1" })).toHaveFocus();
   });
 
+  const SHARED_MESSAGE = "This file is referenced by another library entry, so it was not deleted. Remove the other Library entries that reference this file first.";
+
   it.each([
-    ["shared", "media_file_shared", "Another catalog entry references this physical file.", 409],
+    ["shared", "media_file_shared_path", SHARED_MESSAGE, 409],
     ["unverifiable", "media_file_reference_unverifiable", "A catalog reference could not be verified safely.", 409],
     ["postunlink", "media_file_catalog_commit_failed", "The file was deleted but catalog commit failed.", 500],
-  ])("preserves catalog and server reason on nonretryable %s failure without unintended retry", async (suffix, code, message, status) => {
+  ])("preserves catalog and server reason on nonretryable %s failure without fallback or destructive retry", async (suffix, code, message, status) => {
     const id = `blocked-file-${suffix}`;
-    const { deletes } = setup({ id, response: () => jsonResponse({ error: { code, message, retryable: false } }, status) });
+    const { deletes, fetchMock } = setup({ id, response: () => jsonResponse({ error: { code, message, retryable: false } }, status) });
     const user = await select(id);
-    await user.click(screen.getByRole("button", { name: /Delete File:/ }));
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    await choosePhysical(user);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(message);
     expect(alert).toHaveFocus();
     expect(screen.getByRole("button", { name: id })).toBeEnabled();
     expect(screen.getByLabelText("Library item details")).toHaveTextContent("/library/video/Sample.mp4");
     expect(screen.queryByRole("button", { name: "Retry Delete File" })).not.toBeInTheDocument();
-    const trigger = screen.getByRole("button", { name: /Delete File:/ });
-    expect(trigger).toBeDisabled();
-    fireEvent.click(trigger);
+    // No automatic catalog-only removal after a refused physical delete.
+    expect(deleteUrls(fetchMock)).toEqual([`/api/v1/library/${id}/media-files/1`]);
+    // Reopening the dialog never offers the refused copy as a target again.
+    const dialog = await openDialog(user);
+    const checkbox = within(dialog).getByRole("checkbox", { name: "Also delete files" });
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toBeDisabled();
+    expect(dialog).toHaveTextContent("No physical copy can be deleted here");
+    await user.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+    expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(deletes()).toBe(1);
+    expect(deleteUrls(fetchMock)).toHaveLength(1);
     if (suffix === "postunlink") {
       expect(alert).toHaveTextContent("The physical file was deleted, but the catalog is out of sync");
       expect(alert).not.toHaveTextContent(/nothing.*deleted/i);
     }
   });
 
-  it("disables and guards every copy action while another copy's DELETE is pending", async () => {
+  it("keeps a shared-refused copy unselectable among several copies and still never preselects the other", async () => {
+    const id = "blocked-two-files";
+    const { fetchMock } = setup({
+      id,
+      copies: [mediaFile(), mediaFile({ id: 2, display_path: "/other-copy.mp4" })],
+      response: () => jsonResponse({ error: { code: "media_file_shared_path", message: SHARED_MESSAGE, retryable: false } }, 409),
+    });
+    const user = await select(id);
+    await choosePhysical(user);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Remove the other Library entries that reference this file first.");
+    const dialog = await openDialog(user);
+    await user.click(within(dialog).getByRole("checkbox", { name: "Also delete files" }));
+    const refused = within(dialog).getByRole("radio", { name: `${SAMPLE_COPY} (cannot be deleted here)` });
+    expect(refused).toBeDisabled();
+    expect(refused).not.toBeChecked();
+    expect(within(dialog).getByRole("radio", { name: "App Library — /other-copy.mp4" })).not.toBeChecked();
+    expect(within(dialog).getByRole("button", { name: "Confirm Delete" })).toBeDisabled();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(deleteUrls(fetchMock)).toEqual([`/api/v1/library/${id}/media-files/1`]);
+  });
+
+  it("disables and guards the Delete entry while a copy's DELETE is pending", async () => {
     const pending = deferred<Response>();
     const { deletes } = setup({
       id: "pending-two-files",
       copies: [mediaFile(), mediaFile({ id: 2, display_path: "/other-copy.mp4" })],
       response: () => pending.promise,
     });
-    const user = await openLibraryPage();
-    await user.click(await screen.findByRole("button", { name: "pending-two-files" }));
-    await user.click(await screen.findByRole("button", { name: "Delete File: App Library — /library/video/Sample.mp4" }));
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    const user = await select("pending-two-files");
+    await choosePhysical(user);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     await screen.findByText("Deleting selected file…");
-    const otherCopy = screen.getByRole("button", { name: "Delete File: App Library — /other-copy.mp4" });
-    expect(otherCopy).toBeDisabled();
-    fireEvent.click(otherCopy);
-    expect(screen.queryByRole("region", { name: "Confirm Delete File" })).not.toBeInTheDocument();
+    const entry = screen.getByRole("button", { name: "Delete" });
+    expect(entry).toBeDisabled();
+    fireEvent.click(entry);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(deletes()).toBe(1);
     await act(async () => { pending.resolve(errorResponse("Temporary failure")); });
     await screen.findByRole("alert");
-    expect(otherCopy).toBeEnabled();
+    expect(entry).toBeEnabled();
   });
 
-  it("retryable failure requires fresh confirmation; cancelling retry never sends DELETE", async () => {
+  it("typed no-change failure reopens a confirmation fixed to the same copy and requires fresh confirmation; cancelling retry never sends DELETE", async () => {
     let attempts = 0;
-    const { deletes } = setup({ id: "retry-file-item", response: () => ++attempts === 1 ? errorResponse("Database is busy; try again.") : noContentResponse() });
+    const { deletes, fetchMock } = setup({ id: "retry-file-item", response: () => ++attempts === 1 ? busyResponse("Database is busy; try again.") : noContentResponse() });
     const user = await select("retry-file-item");
-    await user.click(screen.getByRole("button", { name: /Delete File:/ }));
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    await choosePhysical(user);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Database is busy; try again.");
+    expect(screen.queryByRole("button", { name: "Check Library state" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry Delete File" }));
     expect(deletes()).toBe(1);
+    let dialog = screen.getByRole("dialog", { name: "Retry Delete File for “retry-file-item”" });
+    expect(dialog).toHaveTextContent(SAMPLE_COPY);
+    expect(within(dialog).queryByRole("checkbox")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(deletes()).toBe(1);
     expect(screen.getByRole("button", { name: "Retry Delete File" })).toHaveFocus();
     await user.click(screen.getByRole("button", { name: "Retry Delete File" }));
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent(SAMPLE_COPY);
+    expect(deletes()).toBe(1);
+    await user.click(within(dialog).getByRole("button", { name: "Confirm Delete" }));
     await screen.findByText(/Deleted file for “retry-file-item”/);
     expect(deletes()).toBe(2);
+    expect(deleteUrls(fetchMock)).toEqual([1, 2].map(() => "/api/v1/library/retry-file-item/media-files/1"));
+  });
+
+  async function expectNoPhysicalTarget(user: ReturnType<typeof userEvent.setup>) {
+    const dialog = await openDialog(user);
+    const checkbox = within(dialog).getByRole("checkbox", { name: "Also delete files" });
+    expect(checkbox).toBeDisabled();
+    expect(dialog).toHaveTextContent("its result is unknown");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  }
+
+  it.each([
+    ["network", () => Promise.reject(new TypeError("Failed to fetch"))],
+    ["unknown-code", () => jsonResponse({ error: { code: "internal_error", message: "Unexpected failure", retryable: true } }, 500)],
+    ["untyped", () => new Response("<html>Bad gateway</html>", { status: 502 })],
+    ["commit-failed", () => jsonResponse({ error: { code: "media_file_catalog_commit_failed", message: "Catalog out of sync.", retryable: false } }, 500)],
+  ] as const)("never re-dispatches an ambiguous %s outcome after a GET-only check, selection change and route return", async (suffix, response) => {
+    const id = `ambiguous-${suffix}`;
+    const { fetchMock } = setup({ id, response });
+    const user = await select(id);
+    await choosePhysical(user);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("This copy will not be deleted again from here.");
+    // Even a server "retryable" flag on an unknown code offers no retry.
+    expect(screen.queryByRole("button", { name: "Retry Delete File" })).not.toBeInTheDocument();
+    const detailReads = () => fetchMock.mock.calls.filter(([url, init]) => url === `/api/v1/library/${id}` && init?.method !== "DELETE").length;
+    const readsBefore = detailReads();
+    // Read-only check: one GET, no DELETE; a still-listed copy stays blocked.
+    await user.click(within(alert).getByRole("button", { name: "Check Library state" }));
+    expect(await screen.findByText(/still lists App Library — \/library\/video\/Sample\.mp4\. It stays blocked/)).toBeInTheDocument();
+    expect(detailReads()).toBe(readsBefore + 1);
+    await expectNoPhysicalTarget(user);
+    // Selecting another item and returning keeps the target blocked.
+    await user.click(screen.getByRole("button", { name: "Untouched Item" }));
+    await waitFor(() => expect(screen.getByLabelText("Library item details")).toHaveTextContent("Untouched Item"));
+    await user.click(screen.getByRole("button", { name: id }));
+    await screen.findByRole("button", { name: "Delete" });
+    await waitFor(() => expect(screen.getByLabelText("Library item details")).toHaveTextContent(id));
+    await expectNoPhysicalTarget(user);
+    // So does leaving the Library route and coming back (same QueryClient).
+    await user.click(screen.getByRole("link", { name: "New Download" }));
+    await user.click(screen.getByRole("link", { name: "Library" }));
+    await user.click(await screen.findByRole("button", { name: id }));
+    await screen.findByRole("button", { name: "Delete" });
+    await expectNoPhysicalTarget(user);
+    expect(deleteUrls(fetchMock)).toEqual([`/api/v1/library/${id}/media-files/1`]);
+  });
+
+  it("keeps an ambiguous copy blocked while another copy is deleted explicitly, and afterwards", async () => {
+    const id = "ambiguous-two-files";
+    let attempts = 0;
+    const { fetchMock } = setup({
+      id,
+      copies: [mediaFile(), mediaFile({ id: 2, display_path: "/other-copy.mp4" })],
+      response: () => ++attempts === 1 ? Promise.reject(new TypeError("Failed to fetch")) : noContentResponse(),
+    });
+    const user = await select(id);
+    await choosePhysical(user);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
+    await screen.findByRole("button", { name: "Check Library state" });
+    let dialog = await openDialog(user);
+    await user.click(within(dialog).getByRole("checkbox", { name: "Also delete files" }));
+    const blocked = within(dialog).getByRole("radio", { name: `${SAMPLE_COPY} (cannot be deleted here)` });
+    expect(blocked).toBeDisabled();
+    const other = within(dialog).getByRole("radio", { name: "App Library — /other-copy.mp4" });
+    expect(other).not.toBeChecked();
+    await user.click(other);
+    await user.click(within(dialog).getByRole("button", { name: "Confirm Delete" }));
+    await screen.findByText(/Deleted file for “ambiguous-two-files”: App Library — \/other-copy\.mp4/);
+    await waitFor(() => expect(screen.queryByText("Refreshing Library state…")).not.toBeInTheDocument());
+    // Only the ambiguous copy remains listed, and it is still no target.
+    dialog = await openDialog(user);
+    expect(within(dialog).getByRole("checkbox", { name: "Also delete files" })).toBeDisabled();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(deleteUrls(fetchMock)).toEqual([`/api/v1/library/${id}/media-files/1`, `/api/v1/library/${id}/media-files/2`]);
+  });
+
+  it("cannot submit a fixed retry when the current detail no longer shows the original copy, and never adds it back", async () => {
+    const id = "retry-target-gone";
+    const second = mediaFile({ id: 2, display_path: "/retry-survivor.mp4" });
+    const state = reconciliationSetup(id, [mediaFile(), second]);
+    state.setDeleteResponse(() => busyResponse());
+    const user = await confirmTarget(id);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
+    const retry = await screen.findByRole("button", { name: "Retry Delete File" });
+    state.setCopies([second]);
+    await act(async () => { await state.client.refetchQueries({ queryKey: ["library", "detail", id] }); });
+    await waitFor(() => expect(screen.getByLabelText("Library item details")).not.toHaveTextContent("/library/video/Sample.mp4"));
+    await user.click(retry);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("is not shown in the current Library details");
+    expect(dialog).not.toHaveTextContent(SAMPLE_COPY);
+    expect(dialog).not.toHaveTextContent("/retry-survivor.mp4");
+    expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox")).not.toBeInTheDocument();
+    const confirm = within(dialog).getByRole("button", { name: "Confirm Delete" });
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(retry).toHaveFocus();
+    expect(state.deletes()).toBe(1);
+    state.client.clear();
+  });
+
+  it("does not offer a fixed retry target from detail data retained after a background 404", async () => {
+    const id = "retry-stale-404";
+    const state = reconciliationSetup(id, [mediaFile()]);
+    state.setDeleteResponse(() => busyResponse());
+    const user = await confirmTarget(id);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
+    const retry = await screen.findByRole("button", { name: "Retry Delete File" });
+    // The background read fails; TanStack keeps the old item data in cache.
+    state.setReadResponse(() => errorResponse("Not found", 404));
+    await act(async () => { await state.client.refetchQueries({ queryKey: ["library", "detail", id] }); });
+    const detailState = state.client.getQueryState<LibraryItem>(["library", "detail", id]);
+    expect(detailState?.status).toBe("error");
+    expect(detailState?.data?.media_files.map((copy) => copy.id)).toEqual([1]);
+    await user.click(retry);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("is not shown in the current Library details");
+    expect(dialog).not.toHaveTextContent(SAMPLE_COPY);
+    const confirm = within(dialog).getByRole("button", { name: "Confirm Delete" });
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(retry).toHaveFocus();
+    expect(state.deletes()).toBe(1);
+    state.client.clear();
+  });
+
+  it("re-checks the detail query state at click time before a fixed retry dispatches", async () => {
+    const id = "retry-click-time";
+    const state = reconciliationSetup(id, [mediaFile()]);
+    state.setDeleteResponse(() => busyResponse());
+    const user = await confirmTarget(id);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
+    await user.click(await screen.findByRole("button", { name: "Retry Delete File" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent(SAMPLE_COPY);
+    const confirm = within(dialog).getByRole("button", { name: "Confirm Delete" });
+    expect(confirm).toBeEnabled();
+    // The cache turns stale before the rendered dialog can observe it.
+    state.client.getQueryCache().find({ queryKey: ["library", "detail", id] })!
+      .setState({ status: "error", error: new Error("Not found") });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm Delete" })).toBeDisabled());
+    expect(state.deletes()).toBe(1);
+    state.client.clear();
   });
 
   it.each([false, true])("cancels stale pre-delete list/detail reads so deleted copy cannot return (lastCopy=%s)", async (lastCopy) => {
@@ -940,11 +1222,11 @@ describe("LibraryPage Delete File", () => {
     render(<QueryClientProvider client={client}><LibraryPage /></QueryClientProvider>);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: id }));
-    await screen.findByRole("button", { name: "Delete File: App Library — /library/video/Sample.mp4" });
+    await screen.findByRole("button", { name: "Delete" });
     act(() => { void client.invalidateQueries({ queryKey: ["library"] }); });
     await waitFor(() => { expect(listReads).toBe(2); expect(detailReads).toBe(2); });
-    await user.click(screen.getByRole("button", { name: "Delete File: App Library — /library/video/Sample.mp4" }));
-    await user.click(screen.getByRole("button", { name: "Confirm Delete File" }));
+    await choosePhysical(user);
+    await user.click(screen.getByRole("button", { name: "Confirm Delete" }));
     await screen.findByText(lastCopy ? /Library item is no longer present/ : /Other copies remain in the Library/);
     await act(async () => { staleList.resolve(jsonResponse(page([original]))); staleDetail.resolve(jsonResponse(original)); });
     expect(screen.queryByText("/library/video/Sample.mp4")).not.toBeInTheDocument();
@@ -1273,8 +1555,8 @@ describe("LibraryPage detail", () => {
     // Both physical copies, stable API order, with location/path/size.
     const copies = within(detail).getAllByRole("listitem");
     expect(copies.map((copy) => copy.textContent)).toEqual([
-      "App Library/library/music/x.m4a4.0 MiBDelete File",
-      "Plex Music/plex/music/x.m4a8.0 MiBDelete File",
+      "App Library/library/music/x.m4a4.0 MiB",
+      "Plex Music/plex/music/x.m4a8.0 MiB",
     ]);
 
     // Raw catalog ids stay out of the user-facing detail.
@@ -1461,8 +1743,16 @@ describe("LibraryPage remove from library", () => {
 
   async function selectItem(user: ReturnType<typeof userEvent.setup>, name: string) {
     await user.click(await screen.findByRole("button", { name }));
-    // The loaded detail is where the remove action lives.
-    await screen.findByLabelText("Library item details");
+    // The loaded detail is where the Delete entry lives.
+    await screen.findByRole("button", { name: "Delete" });
+  }
+
+  // Default dialog path: `Also delete files` stays OFF.
+  async function confirmCatalogOnly(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("checkbox", { name: "Also delete files" })).not.toBeChecked();
+    await user.click(within(dialog).getByRole("button", { name: "Confirm Delete" }));
   }
 
   it("sends a body-less DELETE for the encoded item id", async () => {
@@ -1476,7 +1766,7 @@ describe("LibraryPage remove from library", () => {
     const user = await openLibraryPage();
 
     await selectItem(user, "Sample Video");
-    await user.click(screen.getByRole("button", { name: "Remove from Library" }));
+    await confirmCatalogOnly(user);
 
     expect(
       await screen.findByText(/Removed “Sample Video” from the Library/),
@@ -1495,8 +1785,8 @@ describe("LibraryPage remove from library", () => {
     ).toHaveLength(1);
   });
 
-  it("distinguishes record-only removal from physical file deletion", async () => {
-    stubRemovableItem({
+  it("distinguishes catalog-only removal from physical file deletion inside one confirmed dialog", async () => {
+    const { fetchMock } = stubRemovableItem({
       itemId: "copy-item",
       title: "Copy Check Item",
       deleteResponse: () => noContentResponse(),
@@ -1505,19 +1795,83 @@ describe("LibraryPage remove from library", () => {
 
     await selectItem(user, "Copy Check Item");
 
+    // One danger entry; nothing is removed without the dialog.
+    const entry = screen.getByRole("button", { name: "Delete" });
+    expect(entry).toHaveClass("button-danger");
+    expect(entry).toHaveAttribute("aria-haspopup", "dialog");
+    expect(screen.queryByRole("button", { name: "Remove from Library" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(entry);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("Removes only this Library entry. The file on disk is not deleted.");
+    await user.click(within(dialog).getByRole("checkbox", { name: "Also delete files" }));
+    expect(dialog).toHaveTextContent("Permanently deletes the physical file on disk");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(
-      screen.getByRole("button", { name: "Remove from Library" }),
+      fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE"),
+    ).toHaveLength(0);
+  });
+
+  it("catalog-only removal of an item with several copies sends one item DELETE and no copy DELETE", async () => {
+    const itemId = "multi-copy-catalog";
+    const copies = [mediaFile(), mediaFile({ id: 2, storage_type: "plex_video", display_path: "/plex/multi.mp4" })];
+    let listRequests = 0;
+    const fetchMock = stubRoutes((url, init) => {
+      if (url === "/api/v1/library?limit=50&offset=0") {
+        listRequests += 1;
+        return jsonResponse(page(listRequests === 1 ? [listItem({ id: itemId, title: "Multi Copy", media_files: copies })] : []));
+      }
+      if (url === `/api/v1/library/${itemId}`) {
+        return init?.method === "DELETE"
+          ? noContentResponse()
+          : jsonResponse(libraryItem({ id: itemId, title: "Multi Copy", media_files: copies }));
+      }
+      return undefined;
+    });
+    const user = await openLibraryPage();
+
+    await selectItem(user, "Multi Copy");
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+    expect(dialog).toHaveTextContent("The file on disk is not deleted.");
+    await user.click(within(dialog).getByRole("button", { name: "Confirm Delete" }));
+
+    expect(
+      await screen.findByText(/Removed “Multi Copy” from the Library\. The file on disk was not deleted\./),
     ).toBeInTheDocument();
-    // Record removal stays separate from the copy-specific danger action.
     expect(
-      screen.getByText(/the file on disk is not deleted/i),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: /delete file/i }),
-    ).toHaveClass("button-danger");
-    expect(
-      screen.queryByText(/confirm|are you sure/i),
-    ).not.toBeInTheDocument();
+      fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE").map(([url]) => url),
+    ).toEqual([`/api/v1/library/${itemId}`]);
+    expect(screen.getByRole("heading", { name: "Page 1" })).toHaveFocus();
+  });
+
+  it("disables Also delete files when the item has no physical copies", async () => {
+    const itemId = "no-copy-dialog";
+    const fetchMock = stubRoutes((url) => {
+      if (url === "/api/v1/library?limit=50&offset=0") {
+        return jsonResponse(page([listItem({ id: itemId, title: "No Copy Item", media_files: [] })]));
+      }
+      if (url === `/api/v1/library/${itemId}`) {
+        return jsonResponse(libraryItem({ id: itemId, title: "No Copy Item", media_files: [] }));
+      }
+      return undefined;
+    });
+    const user = await openLibraryPage();
+
+    await selectItem(user, "No Copy Item");
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = screen.getByRole("dialog");
+    const checkbox = within(dialog).getByRole("checkbox", { name: "Also delete files" });
+    expect(checkbox).toBeDisabled();
+    expect(dialog).toHaveTextContent("No physical copies are recorded for this item.");
+    await user.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+    expect(within(dialog).getByRole("button", { name: "Confirm Delete" })).toBeEnabled();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete" })).toHaveFocus();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
   });
 
   it("shows a pending label, blocks re-triggering while in flight", async () => {
@@ -1530,16 +1884,20 @@ describe("LibraryPage remove from library", () => {
     const user = await openLibraryPage();
 
     await selectItem(user, "Pending Item");
-    await user.click(screen.getByRole("button", { name: "Remove from Library" }));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    const submit = within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm Delete" });
+    // Same-tick double confirmation still sends one request.
+    act(() => { fireEvent.click(submit); fireEvent.click(submit); });
 
     // Pending state: an explicit label plus a disabled control, so a rapid
-    // second click cannot fire a second DELETE.
+    // second click cannot fire a second DELETE or reopen the dialog.
     const pendingButton = screen.getByRole("button", { name: "Removing…" });
     expect(pendingButton).toBeDisabled();
-    const deleteFile = screen.getByRole("button", { name: /Delete File:/ });
-    expect(deleteFile).toBeDisabled();
-    fireEvent.click(deleteFile);
-    expect(screen.queryByRole("region", { name: "Confirm Delete File" })).not.toBeInTheDocument();
+    fireEvent.click(pendingButton);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(
+      fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE").map(([url]) => url),
+    ).toEqual(["/api/v1/library/pending-item"]));
     await user.click(pendingButton);
     expect(
       fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE"),
@@ -1568,7 +1926,7 @@ describe("LibraryPage remove from library", () => {
     const user = await openLibraryPage();
 
     await selectItem(user, "Doomed Item");
-    await user.click(screen.getByRole("button", { name: "Remove from Library" }));
+    await confirmCatalogOnly(user);
 
     const notice = await screen.findByText(
       /Removed “Doomed Item” from the Library\. The file on disk was not deleted\./,
@@ -1608,7 +1966,7 @@ describe("LibraryPage remove from library", () => {
     const user = await openLibraryPage();
 
     await selectItem(user, "Failing Item");
-    await user.click(screen.getByRole("button", { name: "Remove from Library" }));
+    await confirmCatalogOnly(user);
 
     // The failure is announced from inside the still-mounted detail; the
     // list row and the detail stay put so nothing the user was looking at
@@ -1625,11 +1983,13 @@ describe("LibraryPage remove from library", () => {
       screen.getByRole("button", { name: "Failing Item" }),
     ).toBeEnabled();
     expect(screen.getByLabelText("Library item details")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Remove from Library" }),
-    ).toBeEnabled();
+    const entry = screen.getByRole("button", { name: "Delete" });
+    expect(entry).toBeEnabled();
+    expect(entry).toHaveFocus();
 
+    // Catalog-only retry is non-destructive and runs directly, no dialog.
     await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
     expect(
       await screen.findByText(/Removed “Failing Item” from the Library/),
@@ -1677,8 +2037,8 @@ describe("LibraryPage remove from library", () => {
 
     // Start the removal for item A and hold it in flight.
     await user.click(await screen.findByRole("button", { name: "Removing Item" }));
-    await screen.findByLabelText("Library item details");
-    await user.click(screen.getByRole("button", { name: "Remove from Library" }));
+    await screen.findByRole("button", { name: "Delete" });
+    await confirmCatalogOnly(user);
 
     // While the removal is pending the selection context is locked: every
     // item selection control (including the selected row and other rows)

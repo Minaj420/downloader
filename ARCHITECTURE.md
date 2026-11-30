@@ -1435,7 +1435,7 @@ Deletion uses media/library IDs.
 
 # 38. Delete Behaviour
 
-UI model (approved; planned, not implemented; PRODUCT_SPEC §21, §31): the two backend primitives below stay separate, but the UI becomes one Radarr-style Delete modal with `Also delete files` OFF by default. Unchecked calls only the catalog remove (file kept); checked runs the existing safe selected-copy delete (per-copy selection once M7 has several copies). Remove is no longer unconfirmed. No arbitrary path is introduced and the shared-reference guard below is unchanged. The shared-delete error message must tell the user to remove the other catalog references first (finding 4); it is not a guard bypass.
+UI model (implemented, M7-LibraryDelete; behaviour is authoritative in PRODUCT_SPEC §21, §31): one item-level Delete dialog in the frontend sends either the catalog remove or one selected-copy Delete File request; the two backend primitives below stay separate and unchanged, and the frontend never chains them. No path is sent and the shared-reference guard below is unchanged; only its 409 message text changed (finding 4).
 
 ## Remove from Library
 

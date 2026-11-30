@@ -774,7 +774,14 @@ class TestDeleteFile:
             error = response.json()["error"]
             assert error["code"] == "media_file_shared_path"
             assert error["retryable"] is False
-            assert error["message"]
+            # The guard explains what to do instead and never names a path.
+            assert error["message"] == (
+                "This file is referenced by another library entry, so it was "
+                "not deleted. Remove the other Library entries that reference "
+                "this file first."
+            )
+            assert "Shared.mp4" not in error["message"]
+            assert "/" not in error["message"]
 
         assert media_file.read_text() == "shared"
         assert _row_count(settings, "library_items") == 1

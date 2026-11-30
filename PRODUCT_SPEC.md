@@ -871,7 +871,7 @@ Observed gap (user-transferred spec audit, not re-verified here): the Library de
 
 # 21. Library Deletion Model
 
-Two distinct operations are required (their UI is the single Delete modal described at the end of this section).
+Two distinct operations are required (their UI is the single Delete dialog described at the end of this section).
 
 ## Remove from Library
 
@@ -891,12 +891,17 @@ This action must require explicit confirmation.
 
 The interface must make the difference between these operations obvious.
 
-**Single Delete modal (approved; planned, not implemented).** This replaces the earlier requirement of two separate UI actions, and `Remove from Library` is no longer unconfirmed. One Radarr-style Delete modal is used, with `Also delete files` OFF by default:
+**Single Delete dialog (approved user decision; implemented, M7-LibraryDelete).** This replaces the earlier requirement of two separate UI actions, and `Remove from Library` is no longer unconfirmed. The Library item detail has one item-level `Delete` entry; there are no per-copy delete buttons. It opens one Delete dialog; the two backend operations above stay separate and are never chained:
 
-- Unchecked: only the catalog record is removed; the physical file stays.
-- Checked: the existing safe selected-copy delete runs. When M7 introduces several copies, the user chooses per copy. There is no arbitrary path, and the shared-reference deletion guard is not removed.
-- The new modal is not implemented now; the existing backend remove/delete primitives may remain separate.
-- Finding 4: the shared-delete error message must state clearly that the catalog references must be removed first; this explains the guard and is not a bypass.
+- Every open from the `Delete` entry starts fresh with `Also delete files` OFF. (A Retry open is the fixed-target confirmation described below, not a fresh entry.) Cancel or Escape sends nothing, changes no other state (an earlier notice or an unresolved read-only refresh and its Retry stay) and returns focus to the control that opened the dialog.
+- OFF: confirm runs only the catalog removal (Remove from Library), even when the item has several copies; the dialog says the file on disk stays.
+- ON: exactly one physical copy must be chosen, by catalog copy ID (never a path). The sole copy is chosen automatically only when it is the item's only copy and the option is turned on; with several copies nothing is preselected. With no choice there is no confirm. Turning the option off clears the choice. If the item has no copy that may be deleted, the option is disabled.
+- ON confirm sends exactly one Delete File request for that item and copy ID. It never also removes the catalog entry and never falls back to it on failure. When other copies exist, the dialog and the result tell the user they stay.
+- Physical retry: only a failure the server reports with one of the exact existing outcomes that guarantee nothing changed (target changed, storage delete failed, database busy, database failed) offers Retry. Retry opens a confirmation fixed to the original item and copy: it offers no other copy and no catalog-only action, needs a fresh confirmation, and cannot be submitted when the current item details no longer show that copy (the copy is never added back from an earlier view).
+- Known refusals (shared or unverifiable reference, missing or invalid target, unknown item or copy) offer no destructive retry; while the error is shown that copy is not offered as a target. The guard is not bypassed.
+- Unknown result: a network failure, an untyped or unrecognised error (even one flagged retryable), or a catalog commit failure after the file was deleted may already have removed the file. It offers no destructive retry; it offers a read-only check of the Library state (one read, never a delete). That item and copy stay blocked as a Delete File target in this browser session (in memory, until the page is reloaded), across item selection, leaving and returning to Library, rerenders and operations on other copies. A check that still lists the copy does not unblock it, because the file may already be gone. Other copies stay deletable by explicit choice.
+- A failed catalog-only removal may be retried directly, because it does not touch files. A failed Library refresh after a successful file delete retries only the read.
+- Shared-path message (finding 4): the shared-reference 409 tells the user to remove the other Library entries that reference the file first. Code, status and non-retryability are unchanged, and the message names no path. This explains the guard and is not a bypass.
 
 ---
 
@@ -1129,8 +1134,8 @@ The v0.1 release target includes:
 - meaningful video naming
 - media metadata
 - conflict handling
-- Remove from Library (single Delete modal, `Also delete files` OFF by default; §21, approved, planned)
-- Delete File with confirmation (same modal, checkbox ON; §21)
+- Remove from Library (single Delete dialog, `Also delete files` OFF by default; §21, implemented)
+- Delete File with confirmation (same dialog, option ON, one chosen copy; §21, implemented)
 - persistent application state
 
 ---
@@ -1265,8 +1270,8 @@ The product is considered functionally ready for v0.1 when a user can:
 15. Inspect its size, date, location, format, and path.
 16. Retry a failed job.
 17. Cancel an active job.
-18. Remove an item from Library without deleting its file (Delete modal, checkbox OFF; §21).
-19. Explicitly delete a physical file after confirmation (Delete modal, checkbox ON; §21).
+18. Remove an item from Library without deleting its file (Delete dialog, option OFF; §21).
+19. Explicitly delete a physical file after confirmation (Delete dialog, option ON; §21).
 20. Restart the Docker application without losing persistent Library state.
 
 Release gate: this functional readiness is complemented by a one-time v0.1 Release Security Hardening / Audit stage (ARCHITECTURE section 59), run after the v0.1 feature plan (ARCHITECTURE §59 plan items 1–10) and before final v0.1 release acceptance; unresolved validated Critical/Important security findings block the release.

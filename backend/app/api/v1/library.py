@@ -75,7 +75,9 @@ _DELETE_ERROR_BODIES: dict[DeleteMediaFileOutcome, tuple[int, str, str, bool]] =
     DeleteMediaFileOutcome.SHARED_PATH: (
         409,
         "media_file_shared_path",
-        "This file is referenced by another library entry, so it was not deleted.",
+        "This file is referenced by another library entry, so it was not "
+        "deleted. Remove the other Library entries that reference this file "
+        "first.",
         False,
     ),
     DeleteMediaFileOutcome.REFERENCE_UNVERIFIABLE: (

@@ -257,10 +257,10 @@ Library (PRODUCT_SPEC §20–21):
   Location, Path`); mobile: card per item carrying the same fields.
 - Selecting an item reveals a detail panel (title, artwork, URL, platform,
   size, format, path, membership).
-- Two clearly separated destructive actions:
-  **Remove from Library** (record only, quiet/secondary styling) vs
-  **Delete File** (red danger styling + explicit confirmation dialog).
-  The interface must make the difference obvious at a glance.
+- One item-level **Delete** entry (red danger styling) opens a single
+  confirmation dialog that keeps catalog-only removal and Delete File
+  clearly distinct; the behaviour (defaults, copy choice, retry and
+  guards) is defined only in PRODUCT_SPEC §21.
 - Deletion is ID-based through the API; no arbitrary filesystem paths.
 
 ---
