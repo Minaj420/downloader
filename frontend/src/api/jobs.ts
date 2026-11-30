@@ -174,6 +174,8 @@ export interface CreateSingleJobRequest {
   variant_id: string;
   output_profile?: OutputProfile;
   destination: JobDestination;
+  /** Opt-in extra App Library copy; sent only as true, omitted otherwise. */
+  library_copy?: true;
 }
 
 /**
@@ -188,6 +190,8 @@ export interface CreateCollectionJobRequest {
   collection_profile?: CollectionProfile | null;
   output_profile?: OutputProfile;
   destination: JobDestination;
+  /** Opt-in extra App Library copy; sent only as true, omitted otherwise. */
+  library_copy?: true;
 }
 
 export type CreateJobRequest = CreateSingleJobRequest | CreateCollectionJobRequest;

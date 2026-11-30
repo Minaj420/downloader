@@ -118,6 +118,8 @@ export function NewDownloadPage() {
   const [destinationSelection, setDestinationSelection] = useState<{
     analysisId: string;
     destination: JobDestination;
+    // Opt-in extra App Library copy; lives and dies with this selection.
+    libraryCopy: boolean;
   } | null>(null);
   // Remembered choices read once per analysis result object (so a repeated
   // analysis id still re-reads). Explicit resets below clear parts of it, so
@@ -349,14 +351,29 @@ export function NewDownloadPage() {
     liveDestination != null && destinationAvailable(liveDestination)
       ? liveDestination
       : DEFAULT_JOB_DESTINATION;
+  // Effective opt-in: only for the effective Plex destination, never fallback.
+  const libraryCopy =
+    destination !== DEFAULT_JOB_DESTINATION &&
+    liveDestination === destination &&
+    destinationSelection?.libraryCopy === true;
 
   const handleSelectDestination = (target: JobDestination) => {
     const result = analyze.data;
     if (result == null || analyze.isPending || createJob.isPending || createPending.current ||
       !destinationAvailable(target)) return;
+    // Choosing any destination (even the same Plex one) starts without opt-in.
     setDestinationSelection(
-      target === DEFAULT_JOB_DESTINATION ? null : { analysisId: result.analysis_id, destination: target },
+      target === DEFAULT_JOB_DESTINATION
+        ? null
+        : { analysisId: result.analysis_id, destination: target, libraryCopy: false },
     );
+  };
+
+  const handleToggleLibraryCopy = (checked: boolean) => {
+    const result = analyze.data;
+    if (result == null || analyze.isPending || createJob.isPending || createPending.current ||
+      destination === DEFAULT_JOB_DESTINATION) return;
+    setDestinationSelection({ analysisId: result.analysis_id, destination, libraryCopy: checked });
   };
 
   const handleSelectVideoCeiling = (ceiling: CollectionVideoCeiling | null) => {
@@ -596,6 +613,7 @@ export function NewDownloadPage() {
               : { kind: "original_best_available" },
           output_profile: outputProfile,
           destination,
+          ...(libraryCopy ? { library_copy: true as const } : {}),
         },
         { onSuccess: handleCreated, onSettled: releaseCreate },
       );
@@ -609,6 +627,7 @@ export function NewDownloadPage() {
           variant_id: selectedVariantId,
           output_profile: outputProfile,
           destination,
+          ...(libraryCopy ? { library_copy: true as const } : {}),
         },
         { onSuccess: handleCreated, onSettled: releaseCreate },
       );
@@ -883,6 +902,8 @@ export function NewDownloadPage() {
           destination={destination}
           destinationOptions={destinationOptions}
           onSelectDestination={handleSelectDestination}
+          libraryCopy={libraryCopy}
+          onToggleLibraryCopy={handleToggleLibraryCopy}
           onToggleCollectionItem={handleToggleCollectionItem}
           onSelectAllCollectionItems={handleSelectAllCollectionItems}
           onDeselectAllCollectionItems={handleDeselectAllCollectionItems}

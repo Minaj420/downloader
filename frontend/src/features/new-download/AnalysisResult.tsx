@@ -55,6 +55,9 @@ interface AnalysisResultProps {
   destination: JobDestination;
   destinationOptions: Record<"plex_music" | "plex_video", DestinationOptionState>;
   onSelectDestination: (destination: JobDestination) => void;
+  /** Effective opt-in for an extra App Library copy (Plex destinations only). */
+  libraryCopy: boolean;
+  onToggleLibraryCopy: (checked: boolean) => void;
   onDownload: () => void;
   onUseDetectedPlatform: (platform: string) => void;
 }
@@ -93,9 +96,11 @@ export function AnalysisResult({
   destination,
   destinationOptions,
   onSelectDestination,
+  libraryCopy,
+  onToggleLibraryCopy,
   onDownload,
   onUseDetectedPlatform,
-}: AnalysisResultProps) {
+}:AnalysisResultProps) {
   const duration = formatDuration(result.duration_seconds);
   const platformIcon = platformIconUrl(result.detected_platform);
   const audioFormats = result.formats.filter((format) => format.kind === "audio_only");
@@ -414,6 +419,17 @@ export function AnalysisResult({
               <input type="radio" name="destination" disabled />
               This device (coming later)
             </label>
+            {destination !== "app_library" && (
+              <label className="destination-option">
+                <input
+                  type="checkbox"
+                  checked={libraryCopy}
+                  disabled={selectionPending}
+                  onChange={(event) => onToggleLibraryCopy(event.target.checked)}
+                />
+                Keep a copy in App Library
+              </label>
+            )}
           </fieldset>
 
           <footer className="result-actions">

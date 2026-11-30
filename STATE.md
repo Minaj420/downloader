@@ -13,7 +13,8 @@
 - Q3 `main`'de; deneysel dal M7'yi engellemiyor. Compose Q3 UI PASS: 18/20 önizleme, varsayılan ve iptaller dahil silme, restart sonrası eski önizleme reddi, Library katalog kaydı; düğme geometrisi ve oynatma denenmedi.
 - M7-StartupProbe kapandı (28 Kasım macOS Compose smoke PASS). M7-S1 hedefli kontroller ve review temiz.
 - M7-S1: Fedora Compose 3/3 PASS. M7-PlexDownload: homelab Compose 4/4 PASS; Plex taraması bekliyor. 0009 kullanıcı Compose 3/3 PASS. Accepted: doğrulanamayan kopya diskte kalabilir; yayın ile katalog commit'i arasında kesinti olursa Retry dosyaları ezmeden fazladan fiziksel kopya bırakabilir.
-- M7-LibraryCopyAPI/Collection: API, iptal, Activity ve Retry/recovery hazır. 30 Kasım macOS 349 hedefli test, Ruff/mypy ve review PASS; kullanıcı Docker Compose smoke 3/3 PASS (geçersiz istek, tekil iki dosya/tek kayıt, kesinti sonrası koleksiyon Retry 2/2). Dal yerel merge'e hazır; M7 açık. Should-fix: kalıcı koleksiyon Retry entegrasyon testi, SPEC §11/ARCH §19 durum metni ve eski katalog testinde zaman aşımı bağımlılığı.
+- M7-LibraryCopyAPI/Collection yerel `main`'de; 30 Kasım macOS 349 hedefli test, Ruff/mypy ve review PASS, kullanıcı Docker Compose smoke 3/3 PASS. Should-fix: kalıcı koleksiyon Retry entegrasyon testi, SPEC §11/ARCH §19 durum metni ve eski katalog testinde zaman aşımı bağımlılığı.
+- M7 açık; toplu UI Compose smoke bekliyor (M7-LibraryCopyUI): yalnız Plex'te ve başlangıçta kapalı; işaretli tekil/koleksiyonda öğe başına iki dosya, bir Library kaydı; App Library'ye geçince sıfırlanır. Should-fix: ayar yenilemesinde Plex geçici kaybolursa opt-in temizliği; işaret kaldırma/bekleyen POST testi.
 - M7 sonrası v0.1: M6.7 yeni ses parçalarına gömülü kaynak görseli (ARCH §59); henüz başlanmadı.
 - M6.5-T2/T3 Fedora Compose PASS (Mutagen 1.48.1, MP3 etiket ve WAV); T3 hedefli 791 test/Ruff/mypy ve review PASS.
 - M6.5 metin etiketi Compose PASS: Opus/MP3 etiket 2/2, MP3 oynatma, WAV 2/2 uyarısız, Shorts 2/2 oynatma/sıra, ses iptal 1/2 → Retry 2/2 kopyasız. ARCH §14 probe başlığı notu should-fix.
@@ -59,8 +60,7 @@
 - Accepted: YouTube'da aynı gerçek başlık ve eksik availability yanlışlıkla elenebilir. Queue Retry hatası yüzey kaybolunca tekrar seslendirilebilir.
 - Accepted: smoke idle kontrolü atomik değil; testte başka iş başlatılmaz; kullanıcı ağ/restart kurtarma PASS.
 - Accepted: Original remux EXIT_STATUS içindeki disk/izin hatası genel uyarıda kalabilir (PRODUCT_SPEC §14).
-- Accepted: commit anında iptal canlı child uyarısını kaçırabilir; commit edilmiş
-  uyarı DB'de kalır; Activity sorgusu veya uygun cursorla replay'den erişilir.
+- Accepted: commit anında iptal canlı child uyarısını kaçırabilir; kayıt DB'de kalır, Activity sorgusu veya cursorla replay'den erişilir.
 - Accepted: private staging lstat/FFmpeg açılışı, stat/unlink ve inode'a yerinde yazma sınırı sürer;
   eski token'lı çıktılar cleanup'a kadar disk kullanır. Mutlak race koruması değil.
 - Accepted: kill sonrası 5 sn reap + en fazla 1 sn waiter drain; D-state garantisi yok,

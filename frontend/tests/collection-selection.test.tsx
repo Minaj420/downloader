@@ -592,6 +592,51 @@ describe("CollectionSelection", () => {
       expect(createBody(createRequests(fetchMock)[0]).destination).toBe("app_library");
     });
 
+    const COPY = "Keep a copy in App Library";
+    const copyBox = () => within(saveTo()).getByRole("checkbox", { name: COPY });
+    const copyQuery = () => within(saveTo()).queryByRole("checkbox", { name: COPY });
+
+    it("offers the library copy checkbox only for Plex and posts it for a collection", async () => {
+      const fetchMock = collectionFlowHandler({ settings: plexSettings() });
+      const { user } = await renderNewDownload();
+      await analyzeCollection(user);
+      expect(copyQuery()).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      expect(copyQuery()).not.toBeInTheDocument();
+      await user.click(radio("Plex Music"));
+      expect(copyBox()).not.toBeChecked();
+      await user.click(copyBox());
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+
+      const body = createBody(createRequests(fetchMock)[0]);
+      expect(body.library_copy).toBe(true);
+      expect(body.destination).toBe("plex_music");
+    });
+
+    it("omits library_copy when unchecked and clears the opt-in on a mode change", async () => {
+      const fetchMock = collectionFlowHandler({ settings: plexSettings() });
+      const { user } = await renderNewDownload();
+      await analyzeCollection(user);
+
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      await user.click(radio("Plex Music"));
+      await user.click(copyBox());
+      await user.click(screen.getByRole("radio", { name: "Video" }));
+      expect(copyQuery()).not.toBeInTheDocument();
+      await user.click(radio("Plex Videos"));
+      expect(copyBox()).not.toBeChecked();
+
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+      const body = createBody(createRequests(fetchMock)[0]);
+      expect(body.destination).toBe("plex_video");
+      expect(body).not.toHaveProperty("library_copy");
+    });
+
     it("keeps Plex unavailable when the backend does not report it selectable", async () => {
       collectionFlowHandler({ settings: plexSettings(false) });
       const { user } = await renderNewDownload();

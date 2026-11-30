@@ -1341,6 +1341,98 @@ describe("NewDownloadPage", () => {
       expect(radio("Plex Videos")).not.toBeChecked();
     });
 
+    const COPY = "Keep a copy in App Library";
+    const copyBox = () => within(saveTo()).getByRole("checkbox", { name: COPY });
+    const noCopyBox = () =>
+      expect(within(saveTo()).queryByRole("checkbox", { name: COPY })).not.toBeInTheDocument();
+    const postedBody = (fetchMock: ReturnType<typeof stubFetch>) => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/v1/jobs" && init?.method === "POST",
+      );
+      return JSON.parse(String(call?.[1]?.body)) as Record<string, unknown>;
+    };
+
+    it("shows the library copy checkbox only for a Plex selection, unchecked", async () => {
+      plexHandler();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      await waitFor(() => expect(radio("Plex Videos")).toBeEnabled());
+      noCopyBox();
+
+      await user.click(radio("Plex Videos"));
+      expect(copyBox()).not.toBeChecked();
+      expect(copyBox()).toBeEnabled();
+      await user.click(radio("App Library"));
+      noCopyBox();
+
+      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await user.click(radio("Plex Music"));
+      expect(copyBox()).not.toBeChecked();
+    });
+
+    it("hides the checkbox when Plex is unavailable", async () => {
+      plexHandler(false, false);
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      await waitFor(() => expect(radio("Plex Videos")).toBeDisabled());
+      noCopyBox();
+    });
+
+    it("posts library_copy true only when checked and omits it otherwise", async () => {
+      const fetchMock = plexHandler();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      await waitFor(() => expect(radio("Plex Videos")).toBeEnabled());
+      await user.click(radio("Plex Videos"));
+      await user.click(copyBox());
+      expect(copyBox()).toBeChecked();
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      expect(await screen.findByText("Queued")).toBeInTheDocument();
+      expect(postedBody(fetchMock).library_copy).toBe(true);
+      expect(postedBody(fetchMock).destination).toBe("plex_video");
+    });
+
+    it("omits library_copy when unchecked", async () => {
+      const fetchMock = plexHandler();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      await waitFor(() => expect(radio("Plex Videos")).toBeEnabled());
+      await user.click(radio("Plex Videos"));
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      expect(await screen.findByText("Queued")).toBeInTheDocument();
+      expect(postedBody(fetchMock)).not.toHaveProperty("library_copy");
+    });
+
+    it("clears the opt-in on App Library, re-selecting Plex, kind change and new analysis", async () => {
+      plexHandler();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      await waitFor(() => expect(radio("Plex Videos")).toBeEnabled());
+
+      await user.click(radio("Plex Videos"));
+      await user.click(copyBox());
+      await user.click(radio("App Library"));
+      await user.click(radio("Plex Videos"));
+      expect(copyBox()).not.toBeChecked();
+
+      await user.click(copyBox());
+      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await user.click(radio("Plex Music"));
+      expect(copyBox()).not.toBeChecked();
+
+      await user.click(copyBox());
+      await user.click(screen.getByRole("radio", { name: "Up to 720p" }));
+      await user.click(radio("Plex Videos"));
+      expect(copyBox()).not.toBeChecked();
+
+      await user.click(copyBox());
+      await user.click(screen.getByRole("button", { name: "Analyze" }));
+      await waitFor(() => expect(radio("App Library")).toBeChecked());
+      noCopyBox();
+      await user.click(radio("Plex Videos"));
+      expect(copyBox()).not.toBeChecked();
+    });
+
     it("keeps a Plex destination that is not selectable on the server unavailable", async () => {
       plexHandler(false, false);
       const { user } = await renderNewDownload();
