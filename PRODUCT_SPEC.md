@@ -865,6 +865,8 @@ Selecting a Library item should reveal additional information such as:
 
 Observed gap (user-transferred spec audit, not re-verified here): the Library detail does not yet show thumbnail/artwork, extractor/source and playlist/album membership. These detail extras (M9-L) are deferred to **v0.2**; membership depends on the M6.6 grouping decision (also v0.2). v0.1 shows the detail fields that exist today.
 
+**Library list load retry (approved behavior):** when a Library list load fails and there is no page data yet, Retry re-requests the page; while that request is in flight Retry is replaced by the "Loading library…" status (no second Retry is offered), and on recovery keyboard focus moves to the page heading. This applies only to a failed Library list without page data, not to other retries.
+
 ---
 
 # 21. Library Deletion Model

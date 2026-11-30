@@ -15,7 +15,7 @@
 - M7-S1: Fedora Compose 3/3 PASS. M7-PlexDownload: homelab Compose 4/4 PASS; Plex taraması bekliyor. 0009 kullanıcı Compose 3/3 PASS. Accepted: doğrulanamayan kopya diskte kalabilir; yayın ile katalog commit'i arasında kesinti olursa Retry dosyaları ezmeden fazladan fiziksel kopya bırakabilir.
 - M7-LibraryCopyAPI/Collection yerel `main`'de; 30 Kasım macOS 349 hedefli test, Ruff/mypy ve review PASS, kullanıcı Docker Compose smoke 3/3 PASS. Should-fix: kalıcı koleksiyon Retry entegrasyon testi, SPEC §11/ARCH §19 durum metni ve eski katalog testinde zaman aşımı bağımlılığı.
 - M7-LibraryCopyUI: 30 Kasım kullanıcı Docker Compose smoke 4/4 PASS (görünürlük, sıfırlama, tekil, koleksiyon). Should-fix: Plex geçici kaybolursa opt-in temizliği; işaret kaldırma/bekleyen POST testi.
-- M7 açık: önce Library Retry gate hatasını incele; sonra SPEC §21 tek güvenli Delete penceresi ve ARCH §59/Plan 8 gerçek Plex Music taraması. Plansız v0.1 M7 maddesi yok. M7 sonrası M6.7 ses kapak görseli.
+- M7 açık: Library Retry testi onaylı davranışa uyarlandı (SPEC §20); sırada SPEC §21 tek güvenli Delete penceresi ve ARCH §59/Plan 8 gerçek Plex Music taraması. Tam gate kapanışta yeniden çalışır. M7 sonrası M6.7 ses kapak görseli.
 - M6.5-T2/T3 Fedora Compose PASS (Mutagen 1.48.1, MP3 etiket ve WAV); T3 hedefli 791 test/Ruff/mypy ve review PASS.
 - M6.5 metin etiketi Compose PASS: Opus/MP3 etiket 2/2, MP3 oynatma, WAV 2/2 uyarısız, Shorts 2/2 oynatma/sıra, ses iptal 1/2 → Retry 2/2 kopyasız. ARCH §14 probe başlığı notu should-fix.
 - Accepted (M6.5-T2): düşen/yinelenen TXXX değişmeden reddedilebilir (ID3v2.4 dahil). Should-fix: seek hata ayrıntısı ve ses-önce çoklanmış Ogg testi.

@@ -391,7 +391,7 @@ describe("LibraryPage list", () => {
     expect(listRequests).toBe(2);
   });
 
-  it("disables Retry while refetching, ignores duplicate clicks, and focuses the page heading on recovery", async () => {
+  it("replaces Retry with the loading status while refetching, and focuses the page heading on recovery", async () => {
     const pendingRetry = deferred<Response>();
     let listRequests = 0;
     stubRoutes((url) => {
@@ -423,10 +423,15 @@ describe("LibraryPage list", () => {
     const retry = within(alert).getByRole("button", { name: "Retry" });
     await user.click(retry);
 
-    // While the retry refetch is in flight the button sits disabled, so a
-    // duplicate click fires no extra request.
-    expect(retry).toBeDisabled();
-    await user.click(screen.getByRole("button", { name: "Retry" }));
+    // With no page data, the in-flight retry replaces the alert and Retry
+    // with the loading status, so no second Retry can be clicked.
+    expect(await screen.findByText("Loading library…")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Retry" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(listRequests).toBe(2);
 
     await act(async () => {
@@ -439,7 +444,10 @@ describe("LibraryPage list", () => {
       await screen.findByRole("button", { name: "After Retry" }),
     ).toBeInTheDocument();
     // The recovered page moves focus to the page status heading.
-    expect(screen.getByRole("heading", { name: "Page 1" })).toHaveFocus();
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Page 1" })).toHaveFocus(),
+    );
+    expect(listRequests).toBe(2);
   });
 });
 
