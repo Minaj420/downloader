@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import delete, event, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.actors import Actor
 from app.models.jobs import DownloadJob
 from app.models.library import LibraryItem, MediaFile
 from app.repositories import jobs
@@ -144,7 +145,7 @@ async def test_durable_cancel_matrix_and_marker_retained(
 @pytest.mark.parametrize("marker", [False, True])
 async def test_recovery_retains_library_copy_opt_in(tmp_path: Path, marker: bool) -> None:
     engine, sessions = factory(tmp_path)
-    _, manager, _ = runtime(sessions)
+    service, manager, _ = runtime(sessions)
     try:
         await seed(sessions, ["downloading", "completed"], marker=marker,
                    collection_mode="audio", destination="plex_music",
@@ -153,6 +154,14 @@ async def test_recovery_retains_library_copy_opt_in(tmp_path: Path, marker: bool
         async with sessions() as session:
             [row] = (await snapshot(session))["download_jobs"]
         assert row["status"] == ("cancelled" if marker else "failed")
+        assert (row["library_copy_requested"], row["keep_app_copy"]) == (True, False)
+        # Retry after recovery is another in-place update: the opt-in survives.
+        retried = await service.retry_job(Actor(id="owner"), "parent")
+        assert retried is not None and retried.status == "queued"
+        assert retried.destination == "plex_music"
+        async with sessions() as session:
+            [row] = (await snapshot(session))["download_jobs"]
+        assert (row["status"], row["collection_cancel_requested_at"]) == ("queued", None)
         assert (row["library_copy_requested"], row["keep_app_copy"]) == (True, False)
     finally:
         await engine.dispose()

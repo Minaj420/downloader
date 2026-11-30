@@ -146,6 +146,54 @@ def test_restart_interrupted_retry_completes(app_factory: Any, settings: Any) ->
         assert final["status"] == "completed"
 
 
+def test_restart_recovered_plex_retry_keeps_library_copy_opt_in_and_writes_copy(
+    app_factory: Any, settings: Any, tmp_path: Path
+) -> None:
+    binaries = app_factory.binaries
+    extra = _plex_overrides(tmp_path)
+    missing_ffmpeg = str(binaries / "ffmpeg-missing")
+    failing = fake_ytdlp_fail(binaries, "Network error: connection reset")
+    with app_factory(yt_dlp=failing, ffmpeg=missing_ffmpeg, extra=extra) as client:
+        analysis = create_analysis(client)
+        job = client.post("/api/v1/jobs", json={
+            "analysis_id": analysis["analysis_id"], "variant_id": AUDIO_VARIANT,
+            "destination": "plex_music", "library_copy": True,
+        }).json()
+        wait_for_job(client, job["id"], statuses={"failed"})
+        assert client.portal is not None
+        client.portal.call(client.app.state.queue_manager.wait_for_attempt, job["id"])
+    # Simulate a crash mid-download; startup recovery rewrites the row in place.
+    mutate(settings, job["id"], "status = 'downloading', progress_percent = 40")
+    with app_factory(yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=missing_ffmpeg, extra=extra) as client:
+        recovered = client.get(f"/api/v1/jobs/{job['id']}").json()
+        assert recovered["error"]["code"] == "interrupted_by_restart"
+        assert _copy_flags(settings) == [(1, 0)]
+        response = client.post(f"/api/v1/jobs/{job['id']}/retry")
+        assert response.status_code == 200, response.json()
+        assert set(response.json()) == set(job)
+        assert _copy_flags(settings) == [(1, 0)]
+        final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+        assert client.portal is not None
+        client.portal.call(client.app.state.queue_manager.wait_for_attempt, job["id"])
+        library = client.get("/api/v1/library").json()
+
+    assert final["status"] == "completed", final
+    assert final["destination"] == "plex_music"
+    assert _copy_flags(settings) == [(1, 0)]
+    name = final["final_path"]
+    assert sorted(os.listdir(extra["plex_music_dir"])) == [name]
+    plex_file = extra["plex_music_dir"] / name
+    copy_file = settings.library_dir / "audio" / name
+    assert copy_file.read_text() == plex_file.read_text() == "fake media"
+    assert os.stat(plex_file).st_ino != os.stat(copy_file).st_ino
+    # One logical Library item referencing both physical files.
+    [item] = library["items"]
+    assert [entry["storage_type"] for entry in item["media_files"]] == [
+        "plex_music", "app_library",
+    ]
+    assert _COPY_WARNING not in _activity_messages(settings, job["id"])
+
+
 @pytest.mark.parametrize("foreign", [False, True])
 def test_retry_not_found_owner_envelope(
     app_factory: Any, settings: Any, foreign: bool
