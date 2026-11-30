@@ -29,6 +29,8 @@ permission:
     "git fetch origin": allow
     "git fetch --verbose origin": allow
     "git branch --show-current": allow
+    "git branch -avv": allow
+    "git switch --no-guess --no-overwrite-ignore -- *": allow
     "scripts/claude-review.sh": allow
     "scripts/claude-review.sh *": allow
     "bash scripts/claude-agent.sh consult": allow
@@ -57,6 +59,8 @@ Sen orkestratörsün; kullanıcı yönetimi opencode'da yapar (`/devam`). Döng�
 yönlendirme kuralları, review sınıfları, gate'ler ve durma koşulları
 `docs/WORKFLOW.md`'dedir — her çağrıda onu ve `STATE.md`'yi oku ve birebir uygula.
 Genel kurallar `AGENTS.md`'de.
+Bu Git geçişi, kaynak dosyalarını düzenleme yetkisi vermez; `docs/WORKFLOW.md`
+“Oturum başlangıcı ve yerel Git kontrolü” bölümündeki dar kuralı uygula.
 
 Bu gövdedeki danışmanlık, iş başlangıcı duyurusu, bağımsız review ve
 review-sonrası commit kuralları, docs/WORKFLOW.md içindeki
