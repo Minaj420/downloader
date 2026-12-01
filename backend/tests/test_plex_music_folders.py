@@ -24,6 +24,7 @@ from app.services.storage_service import (
 )
 from app.utils.filenames import (
     plex_music_folder_name,
+    sanitize_path_segment,
     validate_plex_music_folder_name,
 )
 from tests.test_storage_utils import _exdev_for_source
@@ -77,6 +78,77 @@ class TestFolderName:
         assert name.endswith(f" [item-{ITEM_ID}]")
         assert name.startswith("ğ")
         validate_plex_music_folder_name(name)
+
+    @pytest.mark.parametrize("scope", ["job", "item"])
+    @pytest.mark.parametrize(
+        ("title", "readable"),
+        [
+            # Unicode whitespace exposed only once the trailing dot is trimmed.
+            ("Şarkı .", "Şarkı"),
+            ("Live  .", "Live"),
+            ("abc . . .", "abc"),
+            (" .", "download"),
+        ],
+    )
+    def test_unicode_space_before_trailing_dot_passes_own_validator(
+        self, scope: str, title: str, readable: str
+    ) -> None:
+        identity = JOB_ID if scope == "job" else ITEM_ID
+        name = plex_music_folder_name(scope, identity, title)
+        assert name == f"{readable} [{scope}-{identity}]"
+        assert validate_plex_music_folder_name(name) == name
+
+    @pytest.mark.parametrize("scope", ["job", "item"])
+    @pytest.mark.parametrize(
+        ("room", "tail", "kept"),
+        [
+            (3, "　bbb", ""),   # cut ends right after an ideographic space
+            (3, " .zzz", ""),  # cut ends on NBSP + dot
+            (2, " xyz", ""),   # cut ends right after NBSP
+            (2, "ğğğ", "ğ"),        # control: a plain multi-byte cut is kept
+        ],
+    )
+    def test_utf8_cut_exposing_unicode_space_passes_own_validator(
+        self, scope: str, room: int, tail: str, kept: str
+    ) -> None:
+        identity = JOB_ID if scope == "job" else ITEM_ID
+        suffix = f" [{scope}-{identity}]"
+        budget = 150 - len(suffix.encode())
+        # ``room`` bytes of the tail fit exactly at the 150-byte cut.
+        head = "a" * (budget - room)
+        name = plex_music_folder_name(scope, identity, head + tail)
+        assert validate_plex_music_folder_name(name) == name
+        assert len(name.encode()) <= 150
+        assert name.endswith(suffix)
+        assert name == f"{head}{kept}{suffix}"
+
+    @pytest.mark.parametrize("scope", ["job", "item"])
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "Song",
+            "Test Video",
+            "Çok  Güzel / Şarkı: \x07Live?",
+            "  spaced. . ",
+            "a [b]",
+            "...",
+            "é",  # decomposed input is stored NFC
+            "ğ" * 400,
+            "x" * 300,
+            "日本語のタイトル " * 20,
+            "a b",  # inner NBSP is kept
+        ],
+    )
+    def test_previously_valid_names_are_byte_identical(
+        self, scope: str, title: str
+    ) -> None:
+        """A title that passed with one cleaning pass keeps the exact same name."""
+        identity = JOB_ID if scope == "job" else ITEM_ID
+        suffix = f" [{scope}-{identity}]"
+        budget = 150 - len(suffix.encode())
+        single_pass = f"{sanitize_path_segment(title, max_bytes=budget)}{suffix}"
+        assert validate_plex_music_folder_name(single_pass) == single_pass
+        assert plex_music_folder_name(scope, identity, title).encode() == single_pass.encode()
 
     @pytest.mark.parametrize(
         ("scope", "identity"),

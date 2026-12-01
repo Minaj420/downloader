@@ -194,8 +194,28 @@ def plex_music_folder_name(scope: str, identity: str, title: str | None) -> str:
     suffix = _plex_music_folder_suffix(scope, identity)
     readable = title if title is not None and title.strip() else "Untitled"
     budget = _PLEX_MUSIC_FOLDER_MAX_BYTES - len(suffix.encode())
-    name = f"{sanitize_path_segment(readable, max_bytes=budget)}{suffix}"
+    name = f"{_stable_path_segment(readable, budget)}{suffix}"
     return validate_plex_music_folder_name(name)
+
+
+def _stable_path_segment(text: str, budget: int) -> str:
+    """Repeat ``sanitize_path_segment`` until its output is its own cleaned form.
+
+    One pass can leave a title the validator's re-clean still changes: the
+    ASCII-only ``rstrip(" .")`` may expose Unicode whitespace (e.g. U+00A0
+    before a final dot) that a further ``strip()`` removes, and the byte cut
+    can end on such whitespace. A title that is already stable returns after
+    the first pass unchanged, so previously valid names stay byte-identical.
+    Every changing pass shortens the text, so the bound is never reached in
+    practice; if it were, the validator still fails closed.
+    """
+    cleaned = sanitize_path_segment(text, max_bytes=budget)
+    for _ in range(len(cleaned) + 1):
+        again = sanitize_path_segment(cleaned, max_bytes=budget)
+        if again == cleaned:
+            break
+        cleaned = again
+    return cleaned
 
 
 def validate_plex_music_folder_name(name: object) -> str:

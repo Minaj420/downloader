@@ -469,6 +469,17 @@ class _JobExecution:
                 on_process_started=self._register_process,
             )
 
+        # Plex Music folder layout (PRODUCT_SPEC §11, ARCHITECTURE §31): a new
+        # Plex Music placement goes into this job's own folder, recomputed from
+        # the persisted job ID and title (no stored path), so Retry and restart
+        # reuse it. Other destinations keep the legacy call shape. Computed
+        # before the tagged copy is pinned, so a naming error can never leave
+        # that copy outside the ``finally`` that discards it.
+        folder_option: dict[str, Any] = (
+            {"plex_folder": plex_music_folder_name("job", record.id, record.title)}
+            if record.destination == MediaStorageType.PLEX_MUSIC.value else {}
+        )
+
         # M6.5 text tags (single audio only): a storage-owned staged copy is
         # edited and verified; the prepared file itself is never touched.
         # ``selection`` pins the chosen inode (tagged copy or the rechecked
@@ -504,14 +515,6 @@ class _JobExecution:
         # for it, so a cancel that lost the publish gate still completes here.
         copy_option: dict[str, Any] = (
             {"library_copy": True} if record.library_copy_requested is True else {}
-        )
-        # Plex Music folder layout (PRODUCT_SPEC §11, ARCHITECTURE §31): a new
-        # Plex Music placement goes into this job's own folder, recomputed from
-        # the persisted job ID and title (no stored path), so Retry and restart
-        # reuse it. Other destinations keep the legacy call shape.
-        folder_option: dict[str, Any] = (
-            {"plex_folder": plex_music_folder_name("job", record.id, record.title)}
-            if record.destination == MediaStorageType.PLEX_MUSIC.value else {}
         )
         try:
             await self._check_cancelled()

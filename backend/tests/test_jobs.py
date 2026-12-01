@@ -25,6 +25,7 @@ from app.models.jobs import ActivityEvent, DownloadJob
 from app.repositories import activity as activity_repo
 from app.repositories import jobs as job_repo
 from app.repositories import library as library_repo
+from app.services import job_runner
 from app.services import queue_manager as queue_runtime
 from app.services.analysis_normalizer import normalize_formats
 from app.services.event_bus import EventBus
@@ -1895,6 +1896,121 @@ class TestPlexDestination:
         assert sorted(os.listdir(extra["plex_music_dir"])) == [folder]
         assert os.listdir(extra["plex_music_dir"] / folder) == ["Test Video.mp4"]
         assert _media_file_rows(settings) == [("plex_music", f"{folder}/Test Video.mp4")]
+
+    @pytest.mark.parametrize(
+        ("title", "readable"),
+        [
+            # Unicode space exposed once the trailing dot is trimmed (N2).
+            ("Canlı Şarkı .", "Canlı Şarkı"),
+            # The 150-byte cut ends right after an ideographic space (N2).
+            ("a" * 108 + "　" + "b" * 20, "a" * 108),
+        ],
+    )
+    def test_unicode_title_saves_into_its_job_folder(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        title: str, readable: str,
+    ) -> None:
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            analyzer_result={**single_video_payload(), "title": title}, extra=extra,
+        ) as client:
+            analysis = create_analysis(client)
+            job = _post_job(client, analysis, AUDIO_VARIANT, "plex_music").json()
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+
+        assert final["status"] == "completed", final
+        folder = f"{readable} [job-{job['id']}]"
+        assert _job_folder(job["id"], title) == folder
+        music = extra["plex_music_dir"]
+        assert os.listdir(music) == [folder]
+        [name] = os.listdir(music / folder)
+        assert final["final_path"] == f"{folder}/{name}"
+        assert (music / folder / name).read_text() == "fake media"
+        assert _media_file_rows(settings) == [("plex_music", f"{folder}/{name}")]
+        assert not (settings.staging_dir / job["id"]).exists()
+
+    def test_unicode_title_retry_saves_into_the_same_job_folder(
+        self, app_factory: Any, settings: Settings, tmp_path: Path
+    ) -> None:
+        title = "Canlı Şarkı ."
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        failing = fake_ytdlp_fail(binaries, "Network error: connection reset")
+        with app_factory(
+            yt_dlp=failing, ffmpeg=str(binaries / "ffmpeg-missing"),
+            analyzer_result={**single_video_payload(), "title": title}, extra=extra,
+        ) as client:
+            analysis = create_analysis(client)
+            job = _post_job(client, analysis, AUDIO_VARIANT, "plex_music").json()
+            failed = wait_for_job(client, job["id"], statuses={"failed"})
+            assert failed["error"]["retryable"]
+            assert client.portal is not None
+            client.portal.call(client.app.state.queue_manager.wait_for_attempt, job["id"])
+            fake_ytdlp_ok(binaries)  # same binary path, now succeeding
+
+            assert client.post(f"/api/v1/jobs/{job['id']}/retry").status_code == 200
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+
+        assert final["status"] == "completed", final
+        folder = f"Canlı Şarkı [job-{job['id']}]"
+        music = extra["plex_music_dir"]
+        assert os.listdir(music) == [folder]
+        [name] = os.listdir(music / folder)
+        assert final["final_path"] == f"{folder}/{name}"
+        assert _media_file_rows(settings) == [("plex_music", f"{folder}/{name}")]
+
+    @pytest.mark.parametrize("name_fails", [False, True])
+    def test_folder_name_is_computed_before_the_tagged_copy(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, name_fails: bool,
+    ) -> None:
+        """No naming error can occur while a pinned tagged copy is outside the
+        ``finally`` that discards it: the folder is named before the copy."""
+        order: list[str] = []
+        real_name = job_runner.plex_music_folder_name
+        real_stage = StorageService.stage_edited_copy
+
+        def recording_name(*args: Any) -> str:
+            order.append("folder_name")
+            if name_fails:
+                raise ValueError("folder name")
+            return real_name(*args)
+
+        async def recording_stage(self: StorageService, *args: Any) -> Any:
+            order.append("tagged_copy")
+            return await real_stage(self, *args)
+
+        # The fake download is ``.mp4``; make it eligible for the tagged copy.
+        monkeypatch.setattr(job_runner, "TAGGABLE_SUFFIXES", frozenset({".mp4"}))
+        monkeypatch.setattr(job_runner, "plex_music_folder_name", recording_name)
+        monkeypatch.setattr(StorageService, "stage_edited_copy", recording_stage)
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            extra=extra,
+        ) as client:
+            analysis = create_analysis(client)
+            job = _post_job(client, analysis, AUDIO_VARIANT, "plex_music").json()
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+            assert client.portal is not None
+            client.portal.call(client.app.state.queue_manager.wait_for_attempt, job["id"])
+
+        music = extra["plex_music_dir"]
+        if name_fails:
+            assert order == ["folder_name"]
+            assert final["status"] == "failed", final
+            assert os.listdir(music) == []
+            assert _media_file_rows(settings) == []
+        else:
+            assert order == ["folder_name", "tagged_copy"]
+            assert final["status"] == "completed", final
+            folder = _job_folder(job["id"])
+            assert os.listdir(music) == [folder]
+            assert os.listdir(music / folder) == ["Test Video.mp4"]
+            assert not (settings.staging_dir / job["id"]).exists()
 
 
 _COPY_WARNING = (
