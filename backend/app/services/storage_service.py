@@ -43,6 +43,7 @@ from app.utils.filenames import (
     conflict_media_filenames,
     sanitize_media_filename,
     sanitize_path_segment,
+    validate_plex_music_folder_name,
 )
 from app.utils.paths import ensure_within_root
 
@@ -551,9 +552,11 @@ class _PublishDir:
     once — at startup, or by the fallback capture when placement began —
     and are never re-captured or re-resolved during the operation.
 
-    A Plex root publishes directly into the root itself: ``name`` is
+    A flat Plex root publishes directly into the root itself: ``name`` is
     ``None``, ``fd`` is a duplicate of the startup-verified root descriptor
-    and ``identity`` equals ``root_identity``. ``unavailable`` maps every
+    and ``identity`` equals ``root_identity``. A Plex Music job folder
+    (ARCHITECTURE §31) is held like a media directory: ``name`` is the
+    validated folder segment below the Plex root. ``unavailable`` maps every
     root replay failure or identity change to ``DestinationUnavailableError``.
 
     ``verify`` replays ``root_steps`` with the existing no-follow,
@@ -767,6 +770,19 @@ class StorageService:
             raise StorageTargetError("extra App Library copy requires a Plex destination")
 
     @staticmethod
+    def _validate_plex_folder(plex_folder: str | None, destination: str) -> str | None:
+        """Refuse a Plex Music job folder unless well-formed and for Plex Music.
+
+        Pure check before any I/O (ARCHITECTURE §31 N2): the folder is one
+        app-generated segment and is only valid for a Plex Music primary.
+        """
+        if plex_folder is None:
+            return None
+        if destination != MediaStorageType.PLEX_MUSIC.value:
+            raise StorageTargetError("a job folder requires the Plex Music destination")
+        return validate_plex_music_folder_name(plex_folder)
+
+    @staticmethod
     def _candidate_names(
         media_kind: str,
         title: str,
@@ -804,6 +820,7 @@ class StorageService:
         source_identity: tuple[int, int] | None = None,
         destination: str = MediaStorageType.APP_LIBRARY.value,
         library_copy: bool = False,
+        plex_folder: str | None = None,
     ) -> PlacementResult:
         """Move finalized media off the event loop without overwriting a target.
 
@@ -844,6 +861,13 @@ class StorageService:
         independent App Library copy after a successful Plex publication;
         see ``_copy_to_library``. The outcome is ``result.library_copy``.
         With an App Library primary it is refused before any I/O.
+
+        ``plex_folder`` (Plex Music only, default ``None`` = flat root) is
+        one app-generated job folder name (``plex_music_folder_name``,
+        ARCHITECTURE §31). It is validated before any I/O, created below the
+        verified root if missing, opened no-follow and identity-checked on
+        every publish attempt; the catalog path becomes ``<folder>/<file>``.
+        An existing non-directory at that name fails closed.
         """
         if staging_key is not None:
             staging_key = self._validated_job_id(staging_key)
@@ -852,6 +876,7 @@ class StorageService:
         self._validate_video_short_edge(video_short_edge, media_kind)
         self._validate_destination(destination, media_kind)
         self._validate_library_copy(library_copy, destination)
+        plex_folder = self._validate_plex_folder(plex_folder, destination)
         extension = source.suffix.lstrip(".") or "bin"
         names = self._candidate_names(
             media_kind, title, extension, video_short_edge=video_short_edge
@@ -868,6 +893,7 @@ class StorageService:
                 source_identity,
                 destination,
                 library_copy=library_copy,
+                plex_folder=plex_folder,
             )
         )
         # Once finalization starts, let its atomic publish finish so callers can
@@ -894,13 +920,15 @@ class StorageService:
         source_identity: tuple[int, int] | None = None,
         destination: str = MediaStorageType.APP_LIBRARY.value,
         library_copy: bool = False,
+        plex_folder: str | None = None,
     ) -> PlacementResult:
         """Place only a regular output owned by the backend child's staging key.
 
         ``destination`` follows the same rules as ``place_final``: App Library
         or a Plex root accepting ``media_kind``, published flat under the
         startup-verified root with no fallback. ``library_copy`` is the same
-        opt-in extra App Library copy as in ``place_final``.
+        opt-in extra App Library copy as in ``place_final``. ``plex_folder``
+        is the same optional Plex Music job folder as in ``place_final``.
 
         ``source_order`` (video only) is the persisted collection position;
         it prefixes the filename as ``NN - Title.ext`` with at least two
@@ -944,13 +972,14 @@ class StorageService:
         self._validate_video_short_edge(video_short_edge, media_kind)
         self._validate_destination(destination, media_kind)
         self._validate_library_copy(library_copy, destination)
+        plex_folder = self._validate_plex_folder(plex_folder, destination)
         operation = asyncio.create_task(asyncio.to_thread(
             self._place_child_final_sync,
             child_staging_key, adapter_output_path, media_kind, title,
             cancel_requested or (lambda: False), publish_guard,
             source_order=source_order, video_short_edge=video_short_edge,
             source_identity=source_identity, destination=destination,
-            library_copy=library_copy,
+            library_copy=library_copy, plex_folder=plex_folder,
         ))
         while True:
             try:
@@ -1233,32 +1262,77 @@ class StorageService:
             os.close(parent_fd)
             raise
 
-    def _open_plex_publish_dir(self, destination: str) -> _PublishDir:
-        """Open a Plex root itself as the flat publish directory, fail closed.
+    def _open_plex_publish_dir(
+        self, destination: str, folder: str | None = None
+    ) -> _PublishDir:
+        """Open a Plex publish directory below the startup root, fail closed.
 
         Only the root captured by ``initialize_delete_roots`` is used: it is
         replayed with the no-follow walker and must still show its startup
         identity. A root that was not captured (unconfigured, missing or
         unsafe at startup) or that changed raises
-        ``DestinationUnavailableError``. Nothing is created (no ``mkdir``),
-        no current path is resolved and there is no App Library fallback.
+        ``DestinationUnavailableError``. No current path is resolved and
+        there is no App Library fallback.
+
+        Without ``folder`` the root itself is the flat publish directory and
+        nothing is created. With ``folder`` (one validated Plex Music job
+        folder name, ARCHITECTURE §31) the folder is created relative to the
+        root descriptor if missing (``EEXIST`` tolerated, never replaced),
+        then opened ``O_DIRECTORY | O_NOFOLLOW``: a file, symlink (also
+        dangling) or other non-directory at that name fails closed with
+        ``StoragePathError`` and is left untouched. Its identity is held so
+        ``_PublishDir.verify`` re-checks root and folder on every attempt.
         """
         captured = self._delete_roots.get(destination)
         if captured is None:
             raise DestinationUnavailableError
+        if folder is not None:
+            if destination != MediaStorageType.PLEX_MUSIC.value:
+                raise StorageTargetError("a job folder requires the Plex Music destination")
+            folder = validate_plex_music_folder_name(folder)
         try:
             root_fd, root_path = self._open_validated_root(destination)
         except (StorageTargetError, StoragePathError, StorageDeleteFailedError, OSError) as exc:
             raise DestinationUnavailableError from exc
         try:
-            fd = os.dup(root_fd)
+            if folder is None:
+                fd = os.dup(root_fd)
+                identity = captured.identity
+                path = root_path
+            else:
+                fd = self._open_job_folder(root_fd, folder)
+                try:
+                    entry = os.fstat(fd)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                identity = (entry.st_dev, entry.st_ino)
+                path = root_path / folder
         except BaseException:
             os.close(root_fd)
             raise
         return _PublishDir(
-            root_fd, fd, None, root_path, captured.identity, captured.steps,
+            root_fd, fd, folder, path, identity, captured.steps,
             captured.identity, self._open_root_descriptor, unavailable=True,
         )
+
+    @staticmethod
+    def _open_job_folder(root_fd: int, folder: str) -> int:
+        """Create (if missing) and open one real job folder under ``root_fd``."""
+        try:
+            os.mkdir(folder, 0o755, dir_fd=root_fd)
+        except FileExistsError:
+            pass
+        try:
+            return os.open(
+                folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd,
+            )
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise StoragePathError(
+                    f"job folder is not a real directory: {folder!r}"
+                ) from exc
+            raise
 
     def _open_publish_dir(self, media_kind: str) -> _PublishDir:
         """Open the flat ``media_kind`` directory through a verified root fd.
@@ -1424,6 +1498,7 @@ class StorageService:
         *,
         allow_link: bool,
         destination: str = MediaStorageType.APP_LIBRARY.value,
+        plex_folder: str | None = None,
     ) -> PlacementResult:
         """Publish a pinned source at the first free name, never clobbering.
 
@@ -1443,11 +1518,16 @@ class StorageService:
 
         A Plex ``destination`` publishes flat into its verified root
         (``_open_plex_publish_dir``); the catalog path is then the bare
-        published name under that storage type.
+        published name under that storage type. With ``plex_folder`` (Plex
+        Music only, already validated) the file is published inside that job
+        folder below the verified root and the catalog path is
+        ``<folder>/<name>``.
         """
         plex = destination != MediaStorageType.APP_LIBRARY.value
+        if plex_folder is not None and not plex:
+            raise StorageTargetError("a job folder requires the Plex Music destination")
         publish = (
-            self._open_plex_publish_dir(destination) if plex
+            self._open_plex_publish_dir(destination, plex_folder) if plex
             else self._open_publish_dir(media_kind)
         )
         temp: tuple[str, tuple[int, int]] | None = None
@@ -1494,7 +1574,11 @@ class StorageService:
             source.delete()  # descriptor-relative identity recheck + unlink
             return PlacementResult(
                 final_path=publish.path / published,
-                relative_path=published if plex else f"{media_kind}/{published}",
+                relative_path=(
+                    f"{media_kind}/{published}" if not plex
+                    else published if plex_folder is None
+                    else f"{plex_folder}/{published}"
+                ),
                 size_bytes=size,
                 identity=expected,
                 storage_type=destination,
@@ -1548,6 +1632,7 @@ class StorageService:
         source_identity: tuple[int, int] | None = None,
         destination: str = MediaStorageType.APP_LIBRARY.value,
         library_copy: bool = False,
+        plex_folder: str | None = None,
     ) -> PlacementResult:
         source = self._prepare_child_output(key, output)
         try:
@@ -1563,7 +1648,7 @@ class StorageService:
             # Always copy from the pinned fd (no portable fd hard link).
             result = self._publish_pinned(
                 source, media_kind, names, cancel_requested, publish_guard,
-                allow_link=False, destination=destination,
+                allow_link=False, destination=destination, plex_folder=plex_folder,
             )
             if library_copy:
                 result.library_copy = self._copy_to_library(source, media_kind, names)
@@ -1583,6 +1668,7 @@ class StorageService:
         destination: str = MediaStorageType.APP_LIBRARY.value,
         *,
         library_copy: bool = False,
+        plex_folder: str | None = None,
     ) -> PlacementResult:
         source = (
             self._pin_unowned_source(source_path) if staging_key is None
@@ -1596,7 +1682,7 @@ class StorageService:
             # from the pinned descriptor.
             result = self._publish_pinned(
                 source, media_kind, names, cancel_requested, publish_guard,
-                allow_link=True, destination=destination,
+                allow_link=True, destination=destination, plex_folder=plex_folder,
             )
             if library_copy:
                 result.library_copy = self._copy_to_library(source, media_kind, names)

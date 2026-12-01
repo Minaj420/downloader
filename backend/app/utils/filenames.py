@@ -20,7 +20,9 @@ room for the prefix, the qualifier, the widest counter and the extension,
 so every candidate shares the same title body.
 """
 
+import re
 import unicodedata
+from pathlib import PurePosixPath
 
 _FORBIDDEN_CHARACTERS = set('/\\:*?"<>|')
 _MAX_FILENAME_LENGTH = 150
@@ -160,6 +162,73 @@ def conflict_media_filenames(
         if name in {".", ".."} or "/" in name or "\x00" in name:
             raise ValueError(f"unsafe media filename candidate: {name!r}")
     return names
+
+
+PLEX_MUSIC_FOLDER_SCOPES = frozenset({"job", "item"})
+_PLEX_MUSIC_FOLDER_MAX_BYTES = 150
+_PLEX_MUSIC_FOLDER_PATTERN = re.compile(r"(.+) \[(job|item)-([0-9a-f]{32})\]", re.DOTALL)
+_HEX_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+
+
+def _plex_music_folder_suffix(scope: str, identity: str) -> str:
+    return f" [{scope}-{identity}]"
+
+
+def plex_music_folder_name(scope: str, identity: str, title: str | None) -> str:
+    """Build the Plex Music job folder name (ARCHITECTURE §31, N2).
+
+    ``<Title> [<scope>-<32 hex>]``: ``scope`` is ``job`` (single job or
+    grouped collection, parent job ID) or ``item`` (default collection
+    child, ``job_items`` ID). The title is readability only: it is cleaned
+    with ``sanitize_path_segment`` and cut to the byte budget left after the
+    fixed ASCII suffix (``Untitled`` when ``None`` or blank). Pure and
+    deterministic, so the same persisted identity always yields the same
+    name across Retry and restart.
+    """
+    if scope not in PLEX_MUSIC_FOLDER_SCOPES:
+        raise ValueError(f"invalid Plex Music folder scope: {scope!r}")
+    if not isinstance(identity, str) or not _HEX_ID_PATTERN.fullmatch(identity):
+        raise ValueError(f"invalid Plex Music folder identity: {identity!r}")
+    if title is not None and not isinstance(title, str):
+        raise TypeError(f"title must be a str or None: {title!r}")
+    suffix = _plex_music_folder_suffix(scope, identity)
+    readable = title if title is not None and title.strip() else "Untitled"
+    budget = _PLEX_MUSIC_FOLDER_MAX_BYTES - len(suffix.encode())
+    name = f"{sanitize_path_segment(readable, max_bytes=budget)}{suffix}"
+    return validate_plex_music_folder_name(name)
+
+
+def validate_plex_music_folder_name(name: object) -> str:
+    """Return ``name`` if it is a well-formed Plex Music folder name, else raise.
+
+    Pure check run by storage before any filesystem call: a ``str`` of at
+    most 150 UTF-8 bytes fully matching ``<title> [(job|item)-<32 hex>]``
+    whose title part is non-empty and already in its own cleaned form
+    (no separators, control characters, NUL, leading/trailing spaces or
+    trailing dots), and which is exactly one non-traversal segment.
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"Plex Music folder name must be a str: {name!r}")
+    if len(name.encode("utf-8", "surrogatepass")) > _PLEX_MUSIC_FOLDER_MAX_BYTES:
+        raise ValueError(f"Plex Music folder name too long: {name!r}")
+    match = _PLEX_MUSIC_FOLDER_PATTERN.fullmatch(name)
+    if match is None:
+        raise ValueError(f"invalid Plex Music folder name: {name!r}")
+    readable, scope, identity = match.groups()
+    budget = _PLEX_MUSIC_FOLDER_MAX_BYTES - len(
+        _plex_music_folder_suffix(scope, identity).encode()
+    )
+    if readable != sanitize_path_segment(readable, max_bytes=budget):
+        raise ValueError(f"Plex Music folder title is not clean: {name!r}")
+    if (
+        name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or PurePosixPath(name).name != name
+    ):
+        raise ValueError(f"Plex Music folder name is not one segment: {name!r}")
+    return name
 
 
 def _split_extension(filename: str) -> tuple[str, str]:
