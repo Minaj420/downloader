@@ -1,12 +1,12 @@
 # Durum — iş akışı: `docs/WORKFLOW.md`
 ## Şu an
-- Mod: Claude-only; GPT review başlangıcı: 6b7704de6ead999aa7583217b88cb7e5c7e0130c
+- Mod: Normal; Claude-only döneminden bekleyen GPT incelemesi kapandı.
 - Lead/reviewer/implementer tanımı GPT‑6.2 Sol (implementer pasif); Luna/Claude değişmedi. ARCH-A tamam: smoke/kapanış STATE'te; ARCH bayat durumları güncellenir, karar çatışmasında durulur.
 - M6 kapandı: kullanıcı Compose smoke ve macOS tam gate; M6 kapsamında plansız v0.1 zorunluluğu yok.
 - M6.5 kapandı: metin etiketi, sunum UI ve temel hata metinleri; bu kapsamda plansız v0.1 zorunluluğu yok.
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
 ## Sıradaki iş
-- M7-PlexLayout: 0010 ve Unicode review/hedefli PASS; kullanıcı Unicode için otomatik testi yeterli buldu. FFmpeg kesilen sonlandırma testi düzeldi (99 hedefli test ve review PASS); sırada tam gate. Should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
+- M7-PlexLayout kapandı; kapsamda plansız v0.1 zorunluluğu yok. Önceki homelab Compose/Plex smoke PASS; kullanıcı Unicode düzeltmesinde otomatik testi yeterli buldu. Should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
 - GitHub sayfası: README/smoke güncellemesi yerelde hazır, push yapılmadı. Bir sonraki oturumda About açıklaması ve konularına dön; yeni talimata kadar Opus kullanma.
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.
@@ -16,7 +16,7 @@
 - M7-S1: Fedora Compose 3/3 PASS. M7-PlexDownload: homelab Compose 4/4 PASS (tarama hariç). 0009 kullanıcı Compose 3/3 PASS. Accepted: doğrulanamayan kopya diskte kalabilir; yayın ile katalog commit'i arasında kesinti olursa Retry dosyaları ezmeden fazladan fiziksel kopya bırakabilir.
 - M7-LibraryCopyAPI/Collection yerel `main`'de; 30 Kasım macOS 349 hedefli test, Ruff/mypy ve review PASS, kullanıcı Docker Compose smoke 3/3 PASS. Should-fix: kalıcı koleksiyon Retry entegrasyon testi, SPEC §11/ARCH §19 durum metni ve eski katalog testinde zaman aşımı bağımlılığı.
 - M7-LibraryCopyUI: 30 Kasım kullanıcı Docker Compose smoke 4/4 PASS (görünürlük, sıfırlama, tekil, koleksiyon). Should-fix: Plex geçici kaybolursa opt-in temizliği; işaret kaldırma/bekleyen POST testi.
-- M7-PlexLayout önceki sürüm: macOS tam gate ve homelab Compose/Plex smoke PASS. Should-fix: S3 gate sayıları tutarsız; boşta restart'ta "graceful shutdown exceeded" (muhtemelen SSE), doğrulanmadı. LibraryDelete homelab Compose/Chromium smoke 3/3 PASS.
+- M7-PlexLayout should-fix: S3 gate sayıları tutarsız; boşta restart'ta "graceful shutdown exceeded" (muhtemelen SSE), doğrulanmadı. LibraryDelete homelab Compose/Chromium smoke 3/3 PASS.
 - M6.5 metin etiketi Compose PASS: Opus/MP3 etiket 2/2, MP3 oynatma, WAV 2/2 uyarısız, Shorts 2/2 oynatma/sıra, ses iptal 1/2 → Retry 2/2 kopyasız. ARCH §14 probe başlığı notu should-fix.
 - Accepted (M6.5-T2): düşen/yinelenen TXXX değişmeden reddedilebilir (ID3v2.4 dahil). Should-fix: seek hata ayrıntısı ve ses-önce çoklanmış Ogg testi.
 - Toplu UI Compose smoke (28 Kasım) kullanıcı PASS 4/4: gezinme/F5 ve Load more; Details/History Retry ve Cancel; Private öğe seçilemiyor, Select All ve sayaç dışında; ağ hatalı playlist öğesinde Queue detayı ve New Download'da yalnız anlaşılır hata mesajı.
@@ -55,7 +55,7 @@
 - 2026-11-17 kullanıcı Fedora Compose Q18 PASS: single/collection5.5s, idle0.8s, Exit0/OOMfalse, exec doğrulandı.
 - Mix4 sabit seçim/completed korundu, auto-resume yok, Retry46→48; MKV VP9/Opus200s tam decode kullanıcı PASS.
 - Host RPM Fusion FFmpeg smoke 23 PASS/0 SKIP; container libx264 ayrıca görüldü. Sonraki skip'i bildir.
-- 2026-12-01 yerel macOS M7 gate 7/8: backend 3737 geçti/30 atlandı/1 başarısız/4 uyarı; FFmpeg zaman aşımı testinde başlangıç işareti oluşmadı. Frontend 427 test ve kontrast 20/20 PASS. Compose smoke değil.
+- 2026-12-01 yerel macOS M7 gate 8/8 PASS: backend 3738 geçti/30 atlandı/4 uyarı; önceki FFmpeg timeout testi geçti. Frontend 427 test, kontrast 20/20. Compose smoke değil.
 ## Bilinen riskler
 - Accepted: YouTube'da aynı gerçek başlık ve eksik availability yanlışlıkla elenebilir. Queue Retry hatası yüzey kaybolunca tekrar seslendirilebilir.
 - Accepted: smoke idle kontrolü atomik değil; testte başka iş başlatılmaz; kullanıcı ağ/restart kurtarma PASS.
