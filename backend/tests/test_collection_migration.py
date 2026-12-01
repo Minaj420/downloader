@@ -407,22 +407,22 @@ def test_0009_adds_library_copy_requested_preserving_rows_and_downgrades(
     assert _schema(database) == schema_0008
 
 
-_INJECT = "inject_0009_failure"
 _BEGIN_0009 = "UPDATE download_jobs SET keep_app_copy = keep_app_copy WHERE 1 = 0"
 
 
-def _set_trigger(database: Path, *, enabled: bool) -> None:
+def _set_trigger(database: Path, *, enabled: bool, label: str = "0009") -> None:
+    inject = f"inject_{label}_failure"
     engine = create_engine(f"sqlite:///{database}")
     with engine.begin() as connection:
         if enabled:
             # Fires on Alembic's version stamp, i.e. after the revision's ALTER
             # ran but before the version update/commit completed.
             connection.execute(text(f"""
-                CREATE TRIGGER {_INJECT} BEFORE UPDATE ON alembic_version
-                BEGIN SELECT RAISE(ABORT, 'injected 0009 failure'); END
+                CREATE TRIGGER {inject} BEFORE UPDATE ON alembic_version
+                BEGIN SELECT RAISE(ABORT, 'injected {label} failure'); END
             """))
         else:
-            connection.execute(text(f"DROP TRIGGER {_INJECT}"))
+            connection.execute(text(f"DROP TRIGGER {inject}"))
     engine.dispose()
 
 
@@ -435,7 +435,9 @@ def _state(database: Path) -> tuple[str | None, dict[str, Any], dict[str, list[d
     return version, _schema(database), rows
 
 
-def _run_failing(database: Path, *, target: str, up: bool) -> None:
+def _run_failing(
+    database: Path, *, target: str, up: bool, label: str = "0009", column: str | None = None,
+) -> None:
     statements: list[tuple[str, bool]] = []
 
     def record(conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
@@ -444,7 +446,7 @@ def _run_failing(database: Path, *, target: str, up: bool) -> None:
 
     event.listen(Engine, "before_cursor_execute", record)
     try:
-        with pytest.raises(exc.IntegrityError, match="injected 0009 failure"):
+        with pytest.raises(exc.IntegrityError, match=f"injected {label} failure"):
             if up:
                 command.upgrade(_alembic_config(database), target)
             else:
@@ -458,6 +460,10 @@ def _run_failing(database: Path, *, target: str, up: bool) -> None:
     stamp_index = next(index for index, sql in enumerate(executed)
                        if sql.startswith("UPDATE alembic_version"))
     assert begin_index < alter_index < stamp_index
+    if column is not None:
+        assert column in executed[alter_index]
+        verb = "ADD COLUMN" if up else "DROP COLUMN"
+        assert executed[alter_index].startswith(f"ALTER TABLE download_jobs {verb}")
     # No table rebuild: the only DDL is one native ALTER on download_jobs.
     assert not any(sql.startswith(("CREATE TABLE", "DROP TABLE")) for sql in executed)
     # The zero-row UPDATE opened the real driver transaction before the ALTER.
@@ -613,6 +619,81 @@ def test_0010_adds_plex_music_grouped_preserving_rows_and_downgrades(
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0009"
     engine.dispose()
     assert _schema(database) == schema_0009
+
+
+def test_0010_version_stamp_failure_rolls_back_both_directions(tmp_path: Path) -> None:
+    database = tmp_path / "plex-grouped-failure.sqlite"
+    _seed_0008(database)
+    upgrade(database, "0009")
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE download_jobs SET library_copy_requested = 1 WHERE id = 'parent'"
+        ))
+    engine.dispose()
+
+    # Upgrade: ALTER ran, version stamp fails -> still 0009, no column, all rows intact.
+    _set_trigger(database, enabled=True, label="0010")
+    before_up = _state(database)
+    assert before_up[0] == "0009"
+    assert {row["id"]: row["library_copy_requested"]
+            for row in before_up[2]["download_jobs"]} == {"parent": 1, "single": 0}
+    _run_failing(database, target="0010", up=True, label="0010", column="plex_music_grouped")
+    assert _state(database) == before_up
+    assert "plex_music_grouped" not in {
+        c[0] for c in before_up[1]["download_jobs"]["columns"]
+    }
+    _set_trigger(database, enabled=False, label="0010")
+
+    # Recovery: without the injection the normal upgrade succeeds.
+    upgrade(database, "0010")
+    version, schema, rows = _state(database)
+    clean = tmp_path / "clean-0010-failure.sqlite"
+    upgrade(clean, "0010")
+    assert version == "0010" and schema == _schema(clean)
+    for row in rows["download_jobs"]:
+        assert row.pop("plex_music_grouped") == 0
+    assert rows == before_up[2]
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as session:
+        assert {job.id: (job.plex_music_grouped, job.library_copy_requested)
+                for job in session.query(DownloadJob)} == {
+            "parent": (False, True), "single": (False, False),
+        }
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE download_jobs SET plex_music_grouped = 1 WHERE id = 'parent'"
+        ))
+    engine.dispose()
+
+    # Downgrade: DROP COLUMN ran, version stamp fails -> still 0010, column, stored
+    # True plex_music_grouped and 0009 library_copy_requested intact, linked rows unchanged.
+    _set_trigger(database, enabled=True, label="0010")
+    before_down = _state(database)
+    assert before_down[0] == "0010"
+    _run_failing(database, target="0009", up=False, label="0010", column="plex_music_grouped")
+    after_down = _state(database)
+    assert after_down == before_down
+    assert {row["id"]: (row["plex_music_grouped"], row["library_copy_requested"])
+            for row in after_down[2]["download_jobs"]} == {
+        "parent": (1, 1), "single": (0, 0),
+    }
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as session:
+        assert {job.id: (job.plex_music_grouped, job.library_copy_requested)
+                for job in session.query(DownloadJob)} == {
+            "parent": (True, True), "single": (False, False),
+        }
+    engine.dispose()
+    _set_trigger(database, enabled=False, label="0010")
+
+    # Recovery: the real downgrade then succeeds and keeps every other row/value.
+    command.downgrade(_alembic_config(database), "0009")
+    version, schema, rows = _state(database)
+    assert version == "0009" and schema == before_up[1]
+    for row in before_down[2]["download_jobs"]:
+        row.pop("plex_music_grouped")
+    assert rows == before_down[2] == before_up[2]
 
 
 @pytest.mark.parametrize("table_name", ["download_jobs", "job_items"])

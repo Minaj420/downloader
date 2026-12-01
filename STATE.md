@@ -6,7 +6,7 @@
 - M6.5 kapandı: metin etiketi, sunum UI ve temel hata metinleri; bu kapsamda plansız v0.1 zorunluluğu yok.
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
 ## Sıradaki iş
-- M7-PlexLayout GPT review açık: sırada 0010 şema+sürüm kaydı rollback testi. Unicode başlık ve staging düzeltmesi hedefli 325 test/Ruff/mypy ve GPT review PASS; should-fix: Retry testinin adı mevcut klasörü yeniden kullanma iddiasında bulunmasın.
+- M7-PlexLayout: kullanıcı onaylı tek ek tur (0010 rollback testi) ve Unicode düzeltmesi GPT review ve hedefli kontrollerden geçti. Kapanış için güncel tam gate ve Unicode Compose smoke bekliyor. Should-fix: Retry test adındaki mevcut klasörün yeniden kullanımı iddiası.
 - GitHub sayfası: README/smoke güncellemesi yerelde hazır, push yapılmadı. Bir sonraki oturumda About açıklaması ve konularına dön; yeni talimata kadar Opus kullanma.
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.
@@ -16,7 +16,7 @@
 - M7-S1: Fedora Compose 3/3 PASS. M7-PlexDownload: homelab Compose 4/4 PASS (tarama hariç). 0009 kullanıcı Compose 3/3 PASS. Accepted: doğrulanamayan kopya diskte kalabilir; yayın ile katalog commit'i arasında kesinti olursa Retry dosyaları ezmeden fazladan fiziksel kopya bırakabilir.
 - M7-LibraryCopyAPI/Collection yerel `main`'de; 30 Kasım macOS 349 hedefli test, Ruff/mypy ve review PASS, kullanıcı Docker Compose smoke 3/3 PASS. Should-fix: kalıcı koleksiyon Retry entegrasyon testi, SPEC §11/ARCH §19 durum metni ve eski katalog testinde zaman aşımı bağımlılığı.
 - M7-LibraryCopyUI: 30 Kasım kullanıcı Docker Compose smoke 4/4 PASS (görünürlük, sıfırlama, tekil, koleksiyon). Should-fix: Plex geçici kaybolursa opt-in temizliği; işaret kaldırma/bekleyen POST testi.
-- M7-PlexLayout önceki doğrulama: macOS tam gate ve homelab Compose/Plex smoke PASS; GPT review kapanmadı. Should-fix: S3 gate sayıları tutarsız; boşta restart'ta "graceful shutdown exceeded" (muhtemelen SSE), doğrulanmadı. LibraryDelete homelab Compose/Chromium smoke 3/3 PASS.
+- M7-PlexLayout önceki sürüm: macOS tam gate ve homelab Compose/Plex smoke PASS. Should-fix: S3 gate sayıları tutarsız; boşta restart'ta "graceful shutdown exceeded" (muhtemelen SSE), doğrulanmadı. LibraryDelete homelab Compose/Chromium smoke 3/3 PASS.
 - M6.5 metin etiketi Compose PASS: Opus/MP3 etiket 2/2, MP3 oynatma, WAV 2/2 uyarısız, Shorts 2/2 oynatma/sıra, ses iptal 1/2 → Retry 2/2 kopyasız. ARCH §14 probe başlığı notu should-fix.
 - Accepted (M6.5-T2): düşen/yinelenen TXXX değişmeden reddedilebilir (ID3v2.4 dahil). Should-fix: seek hata ayrıntısı ve ses-önce çoklanmış Ogg testi.
 - Toplu UI Compose smoke (28 Kasım) kullanıcı PASS 4/4: gezinme/F5 ve Load more; Details/History Retry ve Cancel; Private öğe seçilemiyor, Select All ve sayaç dışında; ağ hatalı playlist öğesinde Queue detayı ve New Download'da yalnız anlaşılır hata mesajı.
