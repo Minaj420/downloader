@@ -20,7 +20,7 @@ from app.integrations.ffmpeg import (
     FFmpegProcessor,
     VideoDimensions,
 )
-from app.integrations.mutagen_tags import TagError
+from app.integrations.mutagen_tags import TagError, TagErrorKind
 from app.integrations.ytdlp import DownloadProgress, YtDlpAnalyzer, YtDlpDownloader
 from app.models.jobs import ActivityEvent, DownloadJob, JobItem
 from app.models.library import LibraryItem, MediaFile
@@ -1654,6 +1654,243 @@ async def test_missing_plex_root_fails_child_without_fallback(tmp_path: Path) ->
         assert not list((tmp_path / "library" / "audio").iterdir())
         # The staged output stays for a Retry to the same destination.
         assert (tmp_path / "staging" / "child-2").exists()
+    finally:
+        await h.engine.dispose()
+
+
+# --- M6.7 child track artwork ------------------------------------------------------
+
+CHILD_COVER = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"child cover" + b"\xff\xd9"
+CHILD_THUMBNAIL = b"\xff\xd8\xff\xdb" + b"own child thumbnail" + b"\xff\xd9"
+
+
+class ChildThumbnails:
+    """The child's own download writes its thumbnail; a stub crops it."""
+
+    def __init__(self, h: Harness, monkeypatch: pytest.MonkeyPatch, *,
+                 data: bytes | None = CHILD_THUMBNAIL, error: BaseException | None = None,
+                 on_cover: Callable[[], None] | None = None) -> None:
+        self.downloads: list[dict[str, Any]] = []
+        self.covers: list[tuple[bytes, str]] = []
+        real = h.adapters.download
+
+        async def download(**kwargs: Any) -> list[str]:
+            self.downloads.append(kwargs)
+            produced = await real(**kwargs)
+            template = kwargs.get("thumbnail_template")
+            if template is not None and data is not None:
+                Path(template.replace("%(ext)s", "jpg")).write_bytes(data)
+            return produced
+
+        async def square_cover(image: bytes, image_format: str,
+                               on_process_started: Any = None) -> bytes:
+            self.covers.append((image, image_format))
+            on_process_started(cast(asyncio.subprocess.Process, h.adapters))
+            if on_cover is not None:
+                on_cover()
+            if error is not None:
+                raise error
+            return CHILD_COVER
+
+        monkeypatch.setattr(h.adapters, "download", download)
+        monkeypatch.setattr(h.adapters, "square_cover", square_cover, raising=False)
+
+
+def child_front_covers(path: Path) -> list[bytes]:
+    return [picture.data for picture in FLAC(path).pictures if picture.type == 3]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("probe", [TAGGED_PROBE, {}], ids=["metadata", "no_metadata"])
+async def test_audio_child_embeds_its_own_thumbnail_with_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: dict[str, Any],
+) -> None:
+    h = Harness(tmp_path)
+    try:
+        await h.seed("audio", output="flac")
+        h.adapters.source = source() | probe
+        h.adapters.convert_bytes = tiny_flac()
+        thumbnails = ChildThumbnails(h, monkeypatch)
+        committed: list[ActivityEvent] = []
+        assert await h.run(committed=committed) == ChildResult.COMPLETED
+        [download] = thumbnails.downloads
+        # Requested only by this child's own single-item download, in its own staging.
+        assert download["url"] == "https://example.com/2"
+        template = Path(download["thumbnail_template"])
+        assert template.parent == tmp_path / "staging" / "child-2"
+        assert template.name.startswith("thumbnail-") and template.name.endswith(".%(ext)s")
+        assert thumbnails.covers == [(CHILD_THUMBNAIL, "jpeg")]
+        published = h.storage.library_root / "audio" / "Track.flac"
+        assert child_front_covers(published) == [CHILD_COVER]
+        title = "Probe Track" if probe else "Track"
+        assert FLAC(published)["TITLE"] == [title]
+        assert committed == [] and await h.warnings() == []
+        assert not h.processes and not (tmp_path / "staging" / "child-2").exists()
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_cover_without_any_tag_source_is_still_embedded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(tmp_path)
+    try:
+        await h.seed("audio", output="flac")
+        async with h.sessions() as session:
+            await session.execute(
+                update(JobItem).where(JobItem.id == "child-2").values(title=None))
+            await session.commit()
+        h.adapters.source = source()
+        h.adapters.convert_bytes = tiny_flac()
+        ChildThumbnails(h, monkeypatch)
+        assert await h.run() == ChildResult.COMPLETED
+        published = h.storage.library_root / "audio" / "Untitled.flac"
+        assert child_front_covers(published) == [CHILD_COVER]
+        assert tag_keys(published) == []
+        assert await h.warnings() == []
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_other_items_and_playlist_images_are_never_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(tmp_path)
+    try:
+        await h.seed("audio", output="flac")
+        h.adapters.source = source() | TAGGED_PROBE
+        h.adapters.convert_bytes = tiny_flac()
+        monkeypatch.setattr(child_runner, "new_thumbnail_stem", lambda: "thumbnail-fixed")
+        # Same name in a sibling item's and the parent's staging; the child's own
+        # download writes none.
+        for key in ("child-9", "parent"):
+            h.storage.job_staging_dir(key).joinpath("thumbnail-fixed.jpg").write_bytes(
+                CHILD_THUMBNAIL)
+        thumbnails = ChildThumbnails(h, monkeypatch, data=None)
+        assert await h.run() == ChildResult.COMPLETED
+        assert thumbnails.covers == []
+        published = h.storage.library_root / "audio" / "Track.flac"
+        assert child_front_covers(published) == [] and FLAC(published)["TITLE"] == ["Probe Track"]
+        assert await h.warnings() == []
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_broken_child_thumbnail_publishes_prepared_target_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(tmp_path)
+    try:
+        await h.seed("audio", output="flac")
+        h.adapters.source = source() | TAGGED_PROBE
+        h.adapters.convert_bytes = tiny_flac()
+        ChildThumbnails(h, monkeypatch, error=FFmpegError(
+            FFmpegFailureKind.FAILED, "/secret", cause=FFmpegFailureCause.EXIT_STATUS))
+        edits = spy_tagging(h, monkeypatch)
+        placements = spy_placement(h, monkeypatch)
+        committed: list[ActivityEvent] = []
+        assert await h.run(committed=committed) == ChildResult.COMPLETED
+        # Cover preparation failed: no tag write; normal placement of the
+        # ready explicit target, byte for byte.
+        assert edits == [] and [identity for _, identity in placements] == [None]
+        published = h.storage.library_root / "audio" / "Track.flac"
+        assert published_files(h) == [published]
+        assert published.read_bytes() == tiny_flac()
+        assert await warning_facts(h) == [
+            ("parent", "job", child_runner._ARTWORK_FALLBACK_SAVED, {"child_id": "child-2"})]
+        assert [e.id for e in committed] == [r.id for r in await h.warnings()]
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_failed_child_cover_embed_publishes_prepared_target_without_text_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(tmp_path)
+    try:
+        await h.seed("audio", output="flac")
+        h.adapters.source = source() | TAGGED_PROBE
+        h.adapters.convert_bytes = tiny_flac()
+        ChildThumbnails(h, monkeypatch)
+        editors: list[Any] = []
+
+        def cover_refusing(suffix: str, tags: Any, failures: Any, cover: Any = None) -> Any:
+            editors.append(cover)
+
+            def refuse(handle: BinaryIO) -> bool:
+                handle.write(b"half")  # a failed candidate is never published
+                failures.append(TagError(TagErrorKind.VERIFY, "cover re-read differs"))
+                return False
+
+            return refuse
+
+        monkeypatch.setattr(child_runner, "_text_tag_editor", cover_refusing)
+        edits = spy_tagging(h, monkeypatch)
+        placements = spy_placement(h, monkeypatch)
+        committed: list[ActivityEvent] = []
+        assert await h.run(committed=committed) == ChildResult.COMPLETED
+        assert editors == [CHILD_COVER]
+        [(_, prepared, result)] = edits
+        assert not result.edited and result.path == prepared
+        assert placements == [(prepared, result.identity)]
+        published = h.storage.library_root / "audio" / "Track.flac"
+        assert published_files(h) == [published]
+        assert published.read_bytes() == tiny_flac()
+        assert await warning_facts(h) == [
+            ("parent", "job", child_runner._ARTWORK_FALLBACK_SAVED, {"child_id": "child-2"})]
+        assert [e.id for e in committed] == [r.id for r in await h.warnings()]
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["wav", "video", "remux_fallback"])
+async def test_ineligible_children_never_get_a_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    h = Harness(tmp_path)
+    try:
+        if case == "video":
+            await h.seed("video", 360)
+        else:
+            await h.seed("audio", output="wav" if case == "wav" else None)
+        h.adapters.source = source() | TAGGED_PROBE
+        if case == "remux_fallback":
+            original_opus(h, exit_status())
+            h.adapters.source = opus_source() | TAGGED_PROBE
+        thumbnails = ChildThumbnails(h, monkeypatch)
+        assert await h.run() == ChildResult.COMPLETED
+        assert thumbnails.covers == []
+        requested = [d.get("thumbnail_template") for d in thumbnails.downloads]
+        assert all(t is None for t in requested) is (case != "remux_fallback")
+        expected = [_REMUX_FALLBACK_SAVED] if case == "remux_fallback" else []
+        assert [r.message for r in await h.warnings()] == expected
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_parent_cancel_during_child_cover_propagates_and_publishes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(tmp_path)
+    try:
+        await h.seed("audio", output="flac")
+        h.adapters.source = source() | TAGGED_PROBE
+        h.adapters.convert_bytes = tiny_flac()
+        ChildThumbnails(h, monkeypatch, on_cover=h.adapters.cancel.set, error=FFmpegError(
+            FFmpegFailureKind.FAILED, "", cause=FFmpegFailureCause.EXIT_STATUS))
+        committed: list[ActivityEvent] = []
+        with pytest.raises(asyncio.CancelledError):
+            await h.run(committed=committed)
+        assert published_files(h) == []
+        assert committed == [] and await h.warnings() == []
+        assert (await h.facts())[5] is None
+        assert not [n for n in staging_names(tmp_path) if n.startswith(".edit-")]
     finally:
         await h.engine.dispose()
 

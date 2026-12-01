@@ -1266,3 +1266,136 @@ def test_probe_cancellation_propagates_reaps_child_and_keeps_media(tmp_path: Pat
 
     assert len(seen) == 1 and seen[0].returncode is not None
     assert media.read_text() == "staged"
+
+
+# --- M6.7 square track cover ------------------------------------------------
+
+COVER_SCRIPT = """#!/bin/sh
+for a in "$@"; do printf '%s\\n' "$a" >> '{argv}'; done
+cat > '{stdin}'
+printf '\\377\\330\\377cover\\377\\331'
+"""
+
+COVER_EMPTY_SCRIPT = """#!/bin/sh
+cat > /dev/null
+"""
+
+COVER_HUGE_SCRIPT = """#!/bin/sh
+cat > /dev/null
+dd if=/dev/zero bs=1048576 count=4 2>/dev/null
+"""
+
+COVER_FAIL_SCRIPT = """#!/bin/sh
+cat > /dev/null
+echo 'Invalid data found when processing input' >&2
+exit 1
+"""
+
+THUMBNAIL = b"\x89PNG\r\n\x1a\n" + b"thumbnail bytes"
+
+
+def _cover(binary: str, image_format: Any = "png", **kwargs: Any) -> bytes:
+    processor = FFmpegProcessor(binary=binary, **kwargs)
+    return asyncio.run(processor.square_cover(THUMBNAIL, image_format))
+
+
+@pytest.mark.parametrize("image_format, demuxer", [
+    ("jpeg", "jpeg_pipe"), ("png", "png_pipe"), ("webp", "webp_pipe"),
+])
+def test_square_cover_exact_argv_and_pipes_only(
+    tmp_path: Path, image_format: Any, demuxer: str,
+) -> None:
+    argv, stdin = tmp_path / "argv", tmp_path / "stdin"
+    binary = _write_script(tmp_path, "ffmpeg", COVER_SCRIPT.format(argv=argv, stdin=stdin))
+
+    assert _cover(binary, image_format) == b"\xff\xd8\xffcover\xff\xd9"
+
+    # Image bytes arrive on stdin, the JPEG leaves on stdout: no path at all.
+    assert stdin.read_bytes() == THUMBNAIL
+    assert argv.read_text().splitlines() == [
+        "-hide_banner", "-nostats", "-nostdin", "-loglevel", "error",
+        "-protocol_whitelist", "pipe",
+        "-max_pixels", "50000000",
+        "-f", demuxer, "-i", "pipe:0",
+        "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn",
+        "-vf", "crop=w=trunc(min(iw\\,ih)/2)*2:h=trunc(min(iw\\,ih)/2)*2,"
+               "scale=w=min(iw\\,1000):h=min(ih\\,1000):flags=lanczos,format=yuvj420p",
+        "-c:v", "mjpeg", "-q:v", "2",
+        "-fs", str(ffmpeg_module.COVER_OUTPUT_LIMIT_BYTES),
+        "-f", "mjpeg", "pipe:1",
+    ]
+    # No temporary input/output file was created anywhere next to it.
+    assert sorted(tmp_path.iterdir()) == sorted([tmp_path / "ffmpeg", argv, stdin])
+
+
+def test_square_cover_nonzero_exit_is_exit_status(tmp_path: Path) -> None:
+    with pytest.raises(FFmpegError) as caught:
+        _cover(_write_script(tmp_path, "ffmpeg", COVER_FAIL_SCRIPT))
+    assert caught.value.kind is FFmpegFailureKind.FAILED
+    assert caught.value.cause is FFmpegFailureCause.EXIT_STATUS
+
+
+def test_square_cover_empty_output_is_no_output(tmp_path: Path) -> None:
+    with pytest.raises(FFmpegError) as caught:
+        _cover(_write_script(tmp_path, "ffmpeg", COVER_EMPTY_SCRIPT))
+    assert caught.value.kind is FFmpegFailureKind.FAILED
+    assert caught.value.cause is FFmpegFailureCause.NO_OUTPUT
+
+
+def test_square_cover_output_at_the_limit_fails_unclassified(tmp_path: Path) -> None:
+    with pytest.raises(FFmpegError) as caught:
+        _cover(_write_script(tmp_path, "ffmpeg", COVER_HUGE_SCRIPT))
+    assert caught.value.kind is FFmpegFailureKind.FAILED
+    assert caught.value.cause is None
+
+
+def test_square_cover_missing_binary(tmp_path: Path) -> None:
+    with pytest.raises(FFmpegError) as caught:
+        _cover(str(tmp_path / "missing-ffmpeg"))
+    assert caught.value.kind is FFmpegFailureKind.BINARY_MISSING
+
+
+def test_square_cover_unstartable_binary_is_spawn(tmp_path: Path) -> None:
+    binary = tmp_path / "ffmpeg"
+    binary.write_text("not executable")
+    binary.chmod(0o644)
+    with pytest.raises(FFmpegError) as caught:
+        _cover(str(binary))
+    assert caught.value.cause is FFmpegFailureCause.SPAWN
+
+
+def test_square_cover_timeout_terminates_and_reaps(tmp_path: Path) -> None:
+    started = tmp_path / "started"
+    binary = _write_script(tmp_path, "ffmpeg", SLOW_SCRIPT.format(started=started))
+    processor = FFmpegProcessor(binary=binary, cover_timeout_seconds=0.5)
+    seen: list[asyncio.subprocess.Process] = []
+
+    with pytest.raises(FFmpegError) as caught:
+        asyncio.run(processor.square_cover(THUMBNAIL, "png", seen.append))
+
+    assert caught.value.kind is FFmpegFailureKind.TIMEOUT
+    assert len(seen) == 1 and seen[0].returncode is not None
+
+
+def test_square_cover_cancellation_terminates_reaps_and_propagates(tmp_path: Path) -> None:
+    started = tmp_path / "started"
+    binary = _write_script(tmp_path, "ffmpeg", SLOW_SCRIPT.format(started=started))
+    processor = FFmpegProcessor(binary=binary)
+    seen: list[asyncio.subprocess.Process] = []
+
+    async def run() -> None:
+        task = asyncio.create_task(processor.square_cover(THUMBNAIL, "png", seen.append))
+        await _wait_for_started(started)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+
+    assert len(seen) == 1 and seen[0].returncode is not None
+
+
+def test_cover_timeout_default_is_separate() -> None:
+    processor = FFmpegProcessor()
+    assert processor._cover_timeout_seconds == 30.0
+    assert processor._timeout_seconds == 600.0

@@ -128,6 +128,7 @@ async def prepare_media(
     child_output: bool = False,
     output: ConversionProfile | None = None,
     original_remux: OriginalRemux | None = None,
+    thumbnail_stem: str | None = None,
 ) -> Path:
     """Prepare one selected stream, optionally sequentially download and merge.
 
@@ -143,6 +144,11 @@ async def prepare_media(
     ``.webm``. Only an ``EXIT_STATUS`` failure, after a fresh cancellation
     check, falls back to the untouched source; every other failure propagates
     unchanged. An explicit ``output`` never falls back.
+
+    ``thumbnail_stem`` (M6.7) applies only to a single audio-only download
+    (never a video or merge step): the same yt-dlp run also writes the item's
+    own thumbnail as ``<stem>.<ext>`` in this staging. It is not returned;
+    the caller looks it up by stem through storage.
     """
     plan = plan_conversion(output, selected, companion) if output is not None else None
     closed = False
@@ -153,7 +159,9 @@ async def prepare_media(
         if task is not None:
             helpers.add(task)
 
-    async def download(prefix: str, format_id: str, index: int, count: int) -> Path:
+    async def download(
+        prefix: str, format_id: str, index: int, count: int, thumbnail: str | None = None,
+    ) -> Path:
         await check_cancelled()
         forward = progress_forwarder(index, count)
 
@@ -164,7 +172,9 @@ async def prepare_media(
             if task is not None:
                 helpers.add(task)
 
-        options = {"child_output": True} if child_output else {}
+        options: dict[str, Any] = {"child_output": True} if child_output else {}
+        if thumbnail is not None:
+            options["thumbnail_template"] = str(staging_dir / f"{thumbnail}.%(ext)s")
         produced = await downloader.download(
             url=source_url,
             format_selector=format_id,
@@ -217,7 +227,8 @@ async def prepare_media(
                 return merged
             source = merged
         else:
-            source = await download("media", selected.format_id, 0, 1)
+            thumbnail = thumbnail_stem if selected.kind == "audio_only" else None
+            source = await download("media", selected.format_id, 0, 1, thumbnail)
             if output is None or plan is None:
                 if original_remux is None or not _remux_eligible(selected, source):
                     return source

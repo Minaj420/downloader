@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import wave
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -400,6 +401,98 @@ def test_real_ffprobe_ignores_attached_cover_before_video_and_cover_only_is_unkn
     measured = asyncio.run(processor.probe_video_dimensions(with_video))
     assert measured == _EVEN_SIZE and measured is not None and measured.label == "240p"
     assert asyncio.run(processor.probe_video_dimensions(cover_only)) is None
+
+
+# --- M6.7 square track cover -------------------------------------------------
+
+
+def _still_image(tmp_path: Path, size: tuple[int, int], name: str, codec: list[str]) -> bytes:
+    frames = _write_raw_frames(tmp_path / f"{name}.rgb", size)
+    return _encode(
+        [*_raw_video_input(frames, size), "-frames:v", "1", *codec, "-f", "image2"],
+        tmp_path / name,
+    ).read_bytes()
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+
+def _huge_gray_png(width: int, height: int) -> bytes:
+    """A small file whose decoded frame is ``width * height`` pixels."""
+    compressor = zlib.compressobj(9)
+    row = bytes(width + 1)  # filter byte + black gray pixels
+    body = b"".join(compressor.compress(row) for _ in range(height)) + compressor.flush()
+    header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", header)
+            + _png_chunk(b"IDAT", body) + _png_chunk(b"IEND", b""))
+
+
+def _cover_dimensions(tmp_path: Path, cover: bytes) -> tuple[int, int]:
+    path = tmp_path / "result.jpg"
+    path.write_bytes(cover)
+    [stream] = _probe(path)["streams"]
+    assert stream["codec_name"] == "mjpeg"
+    return stream["width"], stream["height"]
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("name, size, codec, image_format, edge", [
+    ("wide.jpg", (1200, 800), ["-c:v", "mjpeg", "-pix_fmt", "yuvj420p"], "jpeg", 800),
+    ("tall.png", (301, 501), ["-c:v", "png"], "png", 300),
+    ("large.png", (1300, 1100), ["-c:v", "png"], "png", 1000),
+    ("thumb.webp", (480, 360), ["-c:v", "libwebp"], "webp", 360),
+], ids=["jpeg-landscape", "png-odd-portrait", "png-downscaled", "webp"])
+def test_real_square_cover_is_a_centre_cropped_bounded_jpeg(
+    tmp_path: Path, name: str, size: tuple[int, int], codec: list[str],
+    image_format: Any, edge: int,
+) -> None:
+    _require((codec[1],), ("crop", "scale", "format"))
+    image = _still_image(tmp_path, size, name, codec)
+    processor = FFmpegProcessor(binary=_ffmpeg())
+
+    cover = asyncio.run(processor.square_cover(image, image_format))
+
+    assert cover.startswith(b"\xff\xd8\xff") and cover.endswith(b"\xff\xd9")
+    assert _cover_dimensions(tmp_path, cover) == (edge, edge)
+
+
+@requires_ffmpeg
+def test_real_square_cover_refuses_images_above_the_pixel_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _require((), ("crop", "scale", "format"))
+    # 8000x8000 = 64 MP decoded, above the 50 MP cap, from a file of a few KB.
+    image = _huge_gray_png(8000, 8000)
+    assert len(image) < 1_000_000
+    processor = FFmpegProcessor(binary=_ffmpeg())
+
+    with pytest.raises(FFmpegError) as caught:
+        asyncio.run(processor.square_cover(image, "png"))
+    assert caught.value.kind is FFmpegFailureKind.FAILED
+    # Controls: the same construction decodes when small, and the very same
+    # image decodes once the cap is raised, so the cap is what refused it.
+    small = asyncio.run(processor.square_cover(_huge_gray_png(64, 32), "png"))
+    assert _cover_dimensions(tmp_path, small) == (32, 32)
+    monkeypatch.setattr(ffmpeg_module, "COVER_MAX_INPUT_PIXELS", 100_000_000)
+    raised = asyncio.run(processor.square_cover(image, "png"))
+    assert _cover_dimensions(tmp_path, raised) == (1000, 1000)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("data, image_format", [
+    (b"\x89PNG\r\n\x1a\n" + b"broken" * 20, "png"),
+    (b"#EXTM3U\n#EXTINF:1,\n/etc/hostname\n", "jpeg"),
+    (b"\xff\xd8\xff" + b"\x00" * 64, "jpeg"),
+], ids=["broken-png", "playlist-text", "truncated-jpeg"])
+def test_real_square_cover_broken_input_fails_without_output(
+    tmp_path: Path, data: bytes, image_format: Any,
+) -> None:
+    processor = FFmpegProcessor(binary=_ffmpeg())
+    with pytest.raises(FFmpegError) as caught:
+        asyncio.run(processor.square_cover(data, image_format))
+    assert caught.value.kind is FFmpegFailureKind.FAILED
 
 
 class _ProfileCase(NamedTuple):

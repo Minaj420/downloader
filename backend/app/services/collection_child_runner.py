@@ -44,6 +44,7 @@ from app.services.collection_persistence import (
 from app.services.collection_profile_resolver import resolve_native_child
 from app.services.conversion_plan import plan_conversion, resolve_output_profile
 from app.services.job_runner import (
+    _ARTWORK_FALLBACK_SAVED,
     _DESTINATION_UNAVAILABLE_DETAIL,
     _FFMPEG_KIND_TO_JOB_CODE,
     _LIBRARY_COPY_FAILED,
@@ -60,6 +61,13 @@ from app.services.storage_service import (
     StorageService,
 )
 from app.services.text_tags import intended_text_tags
+from app.services.track_artwork import (
+    CoverResult,
+    new_thumbnail_stem,
+    prepare_track_cover,
+    stage_tagged_copy,
+    wants_track_artwork,
+)
 from app.utils.filenames import plex_music_folder_name
 
 logger = logging.getLogger(__name__)
@@ -365,6 +373,13 @@ class _ChildExecution:
                 nonlocal remux_fallback
                 remux_fallback = True
 
+            # M6.7: only this child's own single-item download writes its
+            # thumbnail, under a fresh name in this child's own staging; the
+            # playlist image is never requested or used.
+            thumbnail_stem = (
+                new_thumbnail_stem()
+                if wants_track_artwork(plan.selected.kind, output) else None
+            )
             media = await prepare_media(
                 selected=plan.selected, companion=plan.companion, source_url=child.source_url,
                 staging_key=child.id, storage=self.deps.storage, downloader=self.deps.downloader,
@@ -372,6 +387,7 @@ class _ChildExecution:
                 on_process_started=self.register, progress_forwarder=self.forwarder,
                 before_merge=before_merge, child_output=True, output=output,
                 original_remux=OriginalRemux(before_merge, record_remux_fallback),
+                thumbnail_stem=thumbnail_stem,
             )
             # Best-effort read-only measurement of the staged video; audio is
             # never probed. Cancellation propagates; the staged file is untouched.
@@ -390,8 +406,11 @@ class _ChildExecution:
             # keep their own fallback); playlist order is never a track tag.
             # ``selection`` pins the chosen inode (tagged copy or the rechecked
             # prepared file) until placement and cleanup are finished.
+            # M6.7: the cover comes only from this attempt's own thumbnail in
+            # this child's staging and is embedded on the same staged copy.
             selection: StagedEditResult | None = None
             tag_fallback = False
+            artwork_fallback = False
             try:
                 tags = intended_text_tags(
                     normalize_source_metadata(source),
@@ -400,24 +419,36 @@ class _ChildExecution:
                 if (
                     plan.selected.kind == "audio_only"
                     and not remux_fallback
-                    and tags is not None
                     and media.suffix.lower() in TAGGABLE_SUFFIXES
                 ):
-                    await self.check()
-                    failures: list[TagError] = []
-                    selection = await self.deps.storage.stage_edited_copy(
-                        child.id, media, _text_tag_editor(media.suffix, tags, failures),
-                    )
-                    if failures:
-                        # Only a typed tag failure is optional: the intact
-                        # prepared output is published instead. Details stay
-                        # in the private log.
-                        logger.warning(
-                            "text tagging failed: job_id=%s child_id=%s kind=%s detail=%s",
-                            self.job_id, child.id, failures[0].kind.value,
-                            failures[0].detail,
+                    cover = CoverResult(None, False)
+                    if thumbnail_stem is not None:
+                        cover = await prepare_track_cover(
+                            storage=self.deps.storage, staging_key=child.id,
+                            stem=thumbnail_stem, ffmpeg=self.deps.ffmpeg,
+                            check_cancelled=self.check, on_process_started=self.register,
                         )
-                        tag_fallback = True
+                    artwork_fallback = cover.failed
+                    # A failed cover preparation skips tagging entirely: the
+                    # prepared output is placed byte for byte as usual.
+                    if not cover.failed and (tags is not None or cover.image is not None):
+                        await self.check()
+                        edit = await stage_tagged_copy(
+                            self.deps.storage, child.id, media,
+                            tags=tags, cover=cover.image, make_editor=_text_tag_editor,
+                        )
+                        selection = edit.selection
+                        failures: list[TagError] = edit.errors
+                        for failure in failures:
+                            # Only a typed tag failure is optional: the intact
+                            # prepared output is published instead. Details
+                            # stay in the private log.
+                            logger.warning(
+                                "text tagging failed: job_id=%s child_id=%s kind=%s detail=%s",
+                                self.job_id, child.id, failure.kind.value, failure.detail,
+                            )
+                        tag_fallback = edit.tags_failed
+                        artwork_fallback = artwork_fallback or edit.cover_failed
                 await self.transition(JobStatus.FINALIZING)
                 # Persisted opt-in (PRODUCT_SPEC §11) for a Plex parent only:
                 # otherwise the legacy placement call shape is unchanged.
@@ -502,6 +533,7 @@ class _ChildExecution:
                     for enabled, message in (
                         (remux_fallback, _REMUX_FALLBACK_SAVED),
                         (tag_fallback, _TAG_FALLBACK_SAVED),
+                        (artwork_fallback, _ARTWORK_FALLBACK_SAVED),
                         # Approved visible form "Item N: ...": N is the persisted
                         # source ordinal only (no path, title or raw failure).
                         (completion.library_copy_failed,

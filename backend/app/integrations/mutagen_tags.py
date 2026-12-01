@@ -1,4 +1,4 @@
-"""Mutagen text-tag adapter (PRODUCT_SPEC §14, ARCHITECTURE §14).
+"""Mutagen text-tag and track-cover adapter (PRODUCT_SPEC §14, ARCHITECTURE §14).
 
 Thin synchronous boundary: it edits tags in place on one candidate file the
 caller already created, opened read/write in binary mode and still owns. It
@@ -8,13 +8,17 @@ not be published.
 
 Only supplied fields are updated. Absent managed fields, unrelated metadata,
 artwork and already known track/disc totals stay; totals are never derived.
+An optional JPEG front cover (M6.7) is added natively only when the file has
+no embedded front cover yet; an existing front cover and every other picture
+stay byte for byte.
 
-Wired only for single audio downloads (job runner, on a storage-owned staged
-copy); collection children are not tagged yet.
+Wired for single audio downloads and audio collection children (runners, on
+a storage-owned staged copy).
 """
 
 from __future__ import annotations
 
+import base64
 import errno
 import re
 from collections.abc import Iterator
@@ -22,8 +26,9 @@ from contextlib import contextmanager
 from enum import StrEnum
 from typing import Any, BinaryIO
 
-from mutagen.flac import FLAC, Padding
+from mutagen.flac import FLAC, Padding, Picture
 from mutagen.id3 import (
+    APIC,
     ID3,
     TALB,
     TDRC,
@@ -36,10 +41,11 @@ from mutagen.id3 import (
     Frames,
     ID3Tags,
     ParseID3v1,
+    PictureType,
     TextFrame,
 )
 from mutagen.mp3 import MP3
-from mutagen.mp4 import MP4
+from mutagen.mp4 import MP4, MP4Cover
 
 # Mutagen has no public API that reveals non-audio MP4 tracks or fragments, and
 # this project writes no parser of its own; hence the version cap in pyproject.
@@ -522,6 +528,82 @@ def _apply(handle: _Handle, audio: Any, tags: TextTags) -> None:
         _apply_vorbis(audio.tags, tags)
 
 
+# --- front cover (M6.7) -----------------------------------------------------
+
+_JPEG_MIME = "image/jpeg"
+_JPEG_MAGIC = b"\xff\xd8\xff"
+_VORBIS_PICTURE_KEY = "METADATA_BLOCK_PICTURE"
+# Unofficial legacy Vorbis cover field; its presence counts as a cover.
+_VORBIS_LEGACY_COVER_KEY = "COVERART"
+
+
+def _vorbis_has_front_cover(comments: Any) -> bool:
+    """A Vorbis comment front cover, or a picture whose type is unknowable.
+
+    An undecodable picture block is treated as a possible front cover, so a
+    second cover is never added next to it.
+    """
+    if comments.get(_VORBIS_LEGACY_COVER_KEY):
+        return True
+    for value in comments.get(_VORBIS_PICTURE_KEY) or []:
+        try:
+            picture = Picture(base64.b64decode(value, validate=True))
+        except Exception:  # binascii.Error, or Mutagen's struct/value errors
+            return True
+        if picture.type == PictureType.COVER_FRONT:
+            return True
+    return False
+
+
+def _has_front_cover(audio: Any) -> bool:
+    """Whether the file already embeds a front cover (MP4: any ``covr``)."""
+    if isinstance(audio, FLAC) and any(
+        picture.type == PictureType.COVER_FRONT for picture in audio.pictures
+    ):
+        return True
+    tags = audio.tags
+    if tags is None:
+        return False
+    if isinstance(audio, MP3):
+        return any(frame.type == PictureType.COVER_FRONT for frame in tags.getall("APIC"))
+    if isinstance(audio, MP4):
+        # MP4 cover atoms carry no picture type; any stored cover is kept.
+        return bool(tags.get("covr"))
+    return _vorbis_has_front_cover(tags)
+
+
+def _flac_picture(cover: bytes) -> Picture:
+    picture = Picture()
+    picture.type = PictureType.COVER_FRONT
+    picture.mime = _JPEG_MIME
+    picture.desc = ""
+    picture.data = cover
+    return picture
+
+
+def _add_front_cover(audio: Any, cover: bytes) -> None:
+    """Add ``cover`` as the native front cover; nothing else is replaced."""
+    tags = audio.tags
+    if isinstance(audio, MP3):
+        # APIC frames are keyed by description: never overwrite another picture.
+        desc, index = "", 1
+        while f"APIC:{desc}" in tags:
+            index += 1
+            desc = f"Front Cover {index}"
+        tags.add(APIC(
+            encoding=Encoding.UTF8, mime=_JPEG_MIME, type=PictureType.COVER_FRONT,
+            desc=desc, data=cover,
+        ))
+    elif isinstance(audio, MP4):
+        tags["covr"] = [MP4Cover(cover, imageformat=MP4Cover.FORMAT_JPEG)]
+    elif isinstance(audio, FLAC):
+        audio.add_picture(_flac_picture(cover))
+    else:
+        # Appended in place: existing comments keep their order and values.
+        encoded = base64.b64encode(_flac_picture(cover).write()).decode("ascii")
+        tags.append((_VORBIS_PICTURE_KEY, encoded))
+
+
 # --- verification -----------------------------------------------------------
 
 _INVARIANTS = (
@@ -583,10 +665,27 @@ def write_text_tags(candidate: BinaryIO, *, suffix: str, tags: TextTags) -> TagO
     ``TagError`` for tag-format problems and the original ``OSError`` for
     genuine I/O failures. Handle position afterwards is unspecified.
     """
+    return write_tags(candidate, suffix=suffix, tags=tags)
+
+
+def write_tags(
+    candidate: BinaryIO, *, suffix: str, tags: TextTags, cover: bytes | None = None,
+) -> TagOutcome:
+    """``write_text_tags`` plus an optional JPEG front ``cover`` (M6.7).
+
+    The cover is added natively (ID3 ``APIC`` front cover, MP4 ``covr``,
+    FLAC picture block, Ogg ``METADATA_BLOCK_PICTURE``) only when the file has
+    no front cover yet; an existing one and all other pictures stay byte for
+    byte. Text tags and cover are saved once and verified by one re-read of
+    every stored tag plus the audio properties. ``NOTHING_TO_WRITE`` when no
+    tags are supplied and the cover is absent or already present.
+    """
+    if cover is not None and not cover.startswith(_JPEG_MAGIC):
+        raise ValueError("cover must be JPEG data")
     suffix = suffix.lower()
     if suffix not in _FAMILY_BY_SUFFIX:
         return TagOutcome.UNSUPPORTED
-    if tags == TextTags():
+    if tags == TextTags() and cover is None:
         return TagOutcome.NOTHING_TO_WRITE
 
     handle = _Handle(candidate)
@@ -594,11 +693,17 @@ def write_text_tags(candidate: BinaryIO, *, suffix: str, tags: TextTags) -> TagO
         audio = _open(handle, suffix)
         if audio is not None:
             invariants = _audio_invariants(audio)
+            add_cover = cover is not None and not _has_front_cover(audio)
     if audio is None:
         return TagOutcome.UNSUPPORTED
+    if tags == TextTags() and not add_cover:
+        return TagOutcome.NOTHING_TO_WRITE
 
     with _translated(handle, TagErrorKind.WRITE):
         _apply(handle, audio, tags)
+        if add_cover:
+            assert cover is not None
+            _add_front_cover(audio, cover)
         expected = _snapshot(audio)
         handle.seek(0)
         audio.save(handle)

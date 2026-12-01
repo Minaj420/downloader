@@ -1059,3 +1059,82 @@ async def test_measure_final_dimensions_probes_relative_staging_by_absolute_path
     )
     assert result == (3, 2)
     assert argv.read_text().splitlines()[-1] == str(media.absolute())
+
+
+# --- M6.7 track thumbnail request ----------------------------------------------
+
+
+def recording_downloads(
+    pipeline: Pipeline, monkeypatch: pytest.MonkeyPatch,
+) -> list[dict[str, Any]]:
+    seen: list[dict[str, Any]] = []
+    original = pipeline.download
+
+    async def record(**kwargs: Any) -> list[str]:
+        seen.append(kwargs)
+        return await original(**kwargs)
+
+    monkeypatch.setattr(pipeline, "download", record)
+    return seen
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("child_output", [False, True])
+@pytest.mark.parametrize("output", [None, "mp3"])
+async def test_audio_download_writes_own_thumbnail_under_the_given_stem(
+    pipeline: Pipeline, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    child_output: bool, output: ConversionProfile | None,
+) -> None:
+    seen = recording_downloads(pipeline, monkeypatch)
+    log = tmp_path / "argv.log"
+    processor = FFmpegProcessor(binary=fake_ffmpeg_record(tmp_path, log))
+    key = "c" * 32
+    result = await prepare_media(
+        selected=(plan := resolve_native_child(source(), mode="audio")).selected,
+        companion=plan.companion, source_url="https://example.com/c", staging_key=key,
+        storage=pipeline.storage, downloader=pipeline, ffmpeg=processor,
+        check_cancelled=pipeline.check, on_process_started=pipeline.process_hook,
+        progress_forwarder=pipeline.forwarder, before_merge=pipeline.before_merge,
+        child_output=child_output, output=output, thumbnail_stem="thumbnail-00ff",
+    )
+    [download] = seen
+    staging = pipeline.storage.job_staging_dir(key)
+    assert download["thumbnail_template"] == str(staging / "thumbnail-00ff.%(ext)s")
+    assert download["output_template"] == str(staging / "media.%(ext)s")
+    assert ("child_output" in download) is child_output
+    # The thumbnail never replaces the prepared media (or the converted target).
+    if output is None:
+        assert result == staging / "media.mp4"
+    else:
+        assert_fresh(result, "converted", output)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode, profile", [
+    ("video", None), ("video", CollectionProfile(max_height=1080)),
+], ids=["muxed", "merged"])
+async def test_video_downloads_never_ask_for_a_thumbnail(
+    pipeline: Pipeline, monkeypatch: pytest.MonkeyPatch, mode: str,
+    profile: CollectionProfile | None,
+) -> None:
+    seen = recording_downloads(pipeline, monkeypatch)
+    plan = resolve_native_child(source(), mode=mode, profile=profile)
+    await prepare_media(
+        selected=plan.selected, companion=plan.companion,
+        source_url="https://example.com/v", staging_key="v" * 32,
+        storage=pipeline.storage, downloader=pipeline, ffmpeg=pipeline,
+        check_cancelled=pipeline.check, on_process_started=pipeline.process_hook,
+        progress_forwarder=pipeline.forwarder, before_merge=pipeline.before_merge,
+        thumbnail_stem="thumbnail-00ff",
+    )
+    assert seen and all("thumbnail_template" not in kwargs for kwargs in seen)
+
+
+@pytest.mark.anyio
+async def test_without_stem_the_download_call_is_unchanged(
+    pipeline: Pipeline, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = recording_downloads(pipeline, monkeypatch)
+    await pipeline.run(resolve_native_child(source(), mode="audio"))
+    [download] = seen
+    assert "thumbnail_template" not in download

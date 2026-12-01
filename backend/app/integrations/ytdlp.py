@@ -341,8 +341,17 @@ class YtDlpDownloader:
         on_progress: Callable[[DownloadProgress], None],
         on_process_started: ProcessCallback | None = None,
         child_output: bool = False,
+        thumbnail_template: str | None = None,
     ) -> list[str]:
-        """Download one format and return the produced file paths."""
+        """Download one format and return the produced file paths.
+
+        ``thumbnail_template`` (M6.7) asks this same single-item run to also
+        write the item's own best thumbnail under that output template
+        (``--write-thumbnail`` with a ``thumbnail:`` template; yt-dlp fetches
+        it, the application does no HTTP). Thumbnail problems are yt-dlp
+        warnings and never fail the download; the thumbnail is not printed
+        and is not part of the returned paths.
+        """
         command = [
             self._binary,
             "--ignore-config",
@@ -363,6 +372,12 @@ class YtDlpDownloader:
         ]
         if child_output:
             command[-1:-1] = ["--playlist-items", "1", "--"]
+        if thumbnail_template is not None:
+            # Before the media ``-o``: the media template stays the last one.
+            output_index = command.index("-o")
+            command[output_index:output_index] = [
+                "--write-thumbnail", "-o", f"thumbnail:{thumbnail_template}",
+            ]
         process = await _spawn(command)
         if on_process_started is not None:
             on_process_started(process)

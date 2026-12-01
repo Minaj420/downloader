@@ -1084,3 +1084,244 @@ def test_damaged_result_is_a_verify_error(
     with pytest.raises(TagError) as caught:
         _write(path, FULL)
     assert caught.value.kind is TagErrorKind.VERIFY
+
+
+# --- M6.7 front cover ---------------------------------------------------------
+
+NEW_COVER = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"new square cover" + b"\xff\xd9"
+
+
+def _write_cover(path: Path, tags: TextTags, cover: bytes | None) -> TagOutcome:
+    with path.open("r+b") as handle:
+        outcome = mutagen_tags.write_tags(handle, suffix=path.suffix, tags=tags, cover=cover)
+        assert not handle.closed
+    return outcome
+
+
+def _vorbis_pictures(tags: Any) -> list[Picture]:
+    values = tags.get("metadata_block_picture") or [] if tags is not None else []
+    return [Picture(base64.b64decode(value)) for value in values]
+
+
+def _pictures(audio: Any) -> list[tuple[int, str, bytes]]:
+    """Every embedded picture as ``(type, mime, data)``; MP4 ``covr`` as type 3."""
+    tags = audio.tags
+    if isinstance(audio, MP3):
+        return [(p.type, p.mime, p.data) for p in tags.getall("APIC")] if tags else []
+    if isinstance(audio, MP4):
+        formats = {MP4Cover.FORMAT_JPEG: "image/jpeg", MP4Cover.FORMAT_PNG: "image/png"}
+        return [(3, formats[c.imageformat], bytes(c)) for c in (tags or {}).get("covr", [])]
+    pictures = list(audio.pictures) if isinstance(audio, FLAC) else []
+    pictures += _vorbis_pictures(tags)
+    return [(p.type, p.mime, p.data) for p in pictures]
+
+
+def _audio_streams(path: Path) -> list[tuple[str, str]]:
+    # An embedded cover may show up as an attached-picture video stream.
+    return [s for s in _stream_types(_probe(path)) if s[0] == "audio"]
+
+
+@requires_ffmpeg
+@all_formats
+def test_cover_is_embedded_natively_with_tags_and_audio_is_preserved(
+    tmp_path: Path, fmt: _Format
+) -> None:
+    path = _make(tmp_path, fmt)
+    cover = _cover_jpeg(tmp_path).read_bytes()
+    packets = _packet_hash(path, "0:a:0")
+    streams = _audio_streams(path)
+
+    assert _write_cover(path, FULL, cover) is TagOutcome.WRITTEN
+
+    audio = fmt.opener(path)
+    assert _native(audio) == _expected_full(audio)
+    assert _pictures(audio) == [(3, "image/jpeg", cover)]
+    if fmt.name == "mp3":
+        assert audio.tags.version == (2, 4, 0)
+    assert _packet_hash(path, "0:a:0") == packets
+    assert _audio_streams(path) == streams
+
+
+@requires_ffmpeg
+@core_formats
+def test_cover_without_metadata_is_embedded_alone(tmp_path: Path, fmt: _Format) -> None:
+    path = _make(tmp_path, fmt)
+    packets = _packet_hash(path, "0:a:0")
+
+    assert _write_cover(path, TextTags(), NEW_COVER) is TagOutcome.WRITTEN
+
+    audio = fmt.opener(path)
+    assert _native(audio) == {}
+    assert _pictures(audio) == [(3, "image/jpeg", NEW_COVER)]
+    assert _packet_hash(path, "0:a:0") == packets
+
+
+@requires_ffmpeg
+@core_formats
+def test_existing_front_cover_is_kept_byte_for_byte(tmp_path: Path, fmt: _Format) -> None:
+    path = _make(tmp_path, fmt)
+    old_cover = _cover_jpeg(tmp_path).read_bytes()
+    _seed(path, fmt, old_cover)
+    before = fmt.opener(path)
+    native, unmanaged = _native(before), _unmanaged(before)
+    digest = _file_digest(path)
+
+    # Nothing else to write: the file is not touched at all.
+    assert _write_cover(path, TextTags(), NEW_COVER) is TagOutcome.NOTHING_TO_WRITE
+    assert _file_digest(path) == digest
+
+    assert _write_cover(path, TextTags(title="New"), NEW_COVER) is TagOutcome.WRITTEN
+    after = fmt.opener(path)
+    assert _unmanaged(after) == unmanaged
+    assert [data for kind, _, data in _pictures(after) if kind == 3] == [old_cover]
+    assert NEW_COVER not in path.read_bytes()
+    result = _native(after)
+    title_key = {MP3: "TIT2", MP4: "\xa9nam"}.get(type(after), "title")
+    assert result.pop(title_key) == ["New"]
+    native.pop(title_key, None)
+    assert result == native
+
+
+def _add_back_cover(path: Path, fmt: _Format, data: bytes) -> None:
+    audio = fmt.opener(path)
+    if audio.tags is None:
+        audio.add_tags()
+    tags: Any = audio.tags
+    if isinstance(audio, MP3):
+        # Empty description: the new front cover must not replace this ``APIC:``.
+        tags.add(APIC(encoding=3, mime="image/png", type=4, desc="", data=data))
+        audio.save()
+        return
+    picture = Picture()
+    picture.type, picture.mime, picture.data = 4, "image/png", data
+    if isinstance(audio, FLAC):
+        audio.add_picture(picture)
+    else:
+        tags["metadata_block_picture"] = base64.b64encode(picture.write()).decode()
+    audio.save()
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("fmt", [f for f in _CORE if f.name != "m4a"],
+                         ids=[f.name for f in _CORE if f.name != "m4a"])
+def test_other_pictures_stay_and_a_front_cover_is_added(tmp_path: Path, fmt: _Format) -> None:
+    path = _make(tmp_path, fmt)
+    back = b"\x89PNG\r\n\x1a\nback cover"
+    _add_back_cover(path, fmt, back)
+
+    assert _write_cover(path, TextTags(), NEW_COVER) is TagOutcome.WRITTEN
+
+    assert sorted(_pictures(fmt.opener(path))) == sorted([
+        (4, "image/png", back), (3, "image/jpeg", NEW_COVER),
+    ])
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("fmt", [_BY_NAME["vorbis"], _BY_NAME["opus"]], ids=["vorbis", "opus"])
+@pytest.mark.parametrize("field, value", [
+    ("metadata_block_picture", "not base64 !!"),
+    ("metadata_block_picture", base64.b64encode(b"short").decode()),
+    ("coverart", "bGVnYWN5"),
+], ids=["undecodable", "truncated", "legacy"])
+def test_unknowable_vorbis_picture_counts_as_a_cover(
+    tmp_path: Path, fmt: _Format, field: str, value: str,
+) -> None:
+    path = _make(tmp_path, fmt)
+    audio = fmt.opener(path)
+    audio.tags[field] = value
+    audio.save()
+    digest = _file_digest(path)
+
+    assert _write_cover(path, TextTags(), NEW_COVER) is TagOutcome.NOTHING_TO_WRITE
+    assert _file_digest(path) == digest
+
+
+@requires_ffmpeg
+def test_mp4_existing_png_cover_is_kept(tmp_path: Path) -> None:
+    fmt = _BY_NAME["m4a"]
+    path = _make(tmp_path, fmt)
+    audio = fmt.opener(path)
+    if audio.tags is None:
+        audio.add_tags()
+    audio.tags["covr"] = [MP4Cover(b"\x89PNG\r\n\x1a\nold", MP4Cover.FORMAT_PNG)]
+    audio.save()
+    digest = _file_digest(path)
+
+    assert _write_cover(path, TextTags(), NEW_COVER) is TagOutcome.NOTHING_TO_WRITE
+    assert _file_digest(path) == digest
+    assert _write_cover(path, TextTags(title="T"), NEW_COVER) is TagOutcome.WRITTEN
+    assert _pictures(fmt.opener(path)) == [(3, "image/png", b"\x89PNG\r\n\x1a\nold")]
+
+
+@pytest.mark.parametrize("cover", [b"\x89PNG\r\n\x1a\n", b"", b"GIF89a"])
+def test_non_jpeg_cover_is_refused_before_touching_the_handle(cover: bytes) -> None:
+    with pytest.raises(ValueError):
+        mutagen_tags.write_tags(
+            cast(BinaryIO, object()), suffix=".flac", tags=TextTags(), cover=cover,
+        )
+
+
+@pytest.mark.parametrize("suffix", [".wav", ".webm", ".mp4", ".mkv", ""])
+def test_cover_for_unapproved_suffix_never_touches_the_handle(suffix: str) -> None:
+    assert mutagen_tags.write_tags(
+        cast(BinaryIO, object()), suffix=suffix, tags=TextTags(), cover=NEW_COVER,
+    ) is TagOutcome.UNSUPPORTED
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("case", [c for c in _FOREIGN if c.name in {
+    "wav-as-mp3", "webm-as-opus", "video-mp4-as-m4a", "mp3-in-mp4",
+}], ids=lambda c: c.name)
+def test_cover_for_unsupported_real_content_is_unchanged(
+    tmp_path: Path, case: _Foreign
+) -> None:
+    _require(case.encoders)
+    tone = _write_tone_wav(tmp_path / "tone.wav")
+    inputs = ["-i", str(tone)]
+    if case.video:
+        frames = _write_raw_frames(tmp_path / "frames.rgb", _EVEN_SIZE)
+        inputs = [*_raw_video_input(frames, _EVEN_SIZE), *inputs,
+                  "-map", "0:v:0", "-map", "1:a:0"]
+    path = _encode([*inputs, *case.arguments], tmp_path / f"case{case.suffix}")
+    before = _file_digest(path)
+
+    assert _write_cover(path, TextTags(), NEW_COVER) is TagOutcome.UNSUPPORTED
+    assert _file_digest(path) == before
+
+
+@requires_ffmpeg
+def test_mp3_with_id3v1_refuses_cover_untouched(tmp_path: Path) -> None:
+    path = _make(tmp_path, _BY_NAME["mp3"])
+    with path.open("ab") as handle:
+        handle.write(b"TAG" + b"\x00" * 125)
+    before = _file_digest(path)
+    with pytest.raises(TagError) as caught:
+        _write_cover(path, TextTags(), NEW_COVER)
+    assert caught.value.kind is TagErrorKind.WRITE
+    assert _file_digest(path) == before
+
+
+@requires_ffmpeg
+@core_formats
+def test_cover_dropped_on_save_is_a_verify_error(
+    tmp_path: Path, fmt: _Format, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _make(tmp_path, fmt)
+    real_save = fmt.opener.save  # type: ignore[attr-defined]
+
+    def dropping_save(self: Any, *args: Any, **kwargs: Any) -> None:
+        tags: Any = self.tags
+        if isinstance(self, MP3):
+            tags.delall("APIC")
+        elif isinstance(self, MP4):
+            del tags["covr"]
+        elif isinstance(self, FLAC):
+            self.clear_pictures()
+        else:
+            del tags["metadata_block_picture"]
+        real_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(fmt.opener, "save", dropping_save)
+    with pytest.raises(TagError) as caught:
+        _write_cover(path, TextTags(title="T"), NEW_COVER)
+    assert caught.value.kind is TagErrorKind.VERIFY

@@ -1068,6 +1068,41 @@ class StorageService:
         prepared.close()
         return True
 
+    async def read_staged_bytes(
+        self, staging_key: str, path: Path, *, limit: int,
+    ) -> bytes | None:
+        """Read at most ``limit + 1`` bytes of a file in ``staging_key``'s staging.
+
+        Same no-follow, FIFO-safe pin as child placement; the bytes come from
+        the pinned descriptor, so a longer result means "above ``limit``"
+        without reading the rest. ``None`` only when the entry does not exist.
+        A symlink, non-regular entry, path outside that staging or an I/O
+        error raises (never treated as missing). Nothing is mutated and no
+        descriptor outlives the worker thread.
+        """
+        staging_key = self._validated_job_id(staging_key)
+        if limit < 0:
+            raise ValueError("limit must not be negative")
+        return await asyncio.to_thread(self._read_staged_bytes_sync, staging_key, path, limit)
+
+    def _read_staged_bytes_sync(self, key: str, path: Path, limit: int) -> bytes | None:
+        try:
+            pinned = self._prepare_child_output(key, path)
+        except MediaFileMissingError:
+            return None
+        try:
+            chunks: list[bytes] = []
+            remaining = limit + 1
+            while remaining > 0:
+                chunk = os.read(pinned._pinned_fd, min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
+        finally:
+            pinned.close()
+
     async def stage_edited_copy(
         self, staging_key: str, source: Path, edit: Callable[[BinaryIO], bool],
     ) -> StagedEditResult:

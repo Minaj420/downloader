@@ -41,12 +41,7 @@ from app.integrations.ffmpeg import (
     FFmpegProcessor,
     VideoDimensions,
 )
-from app.integrations.mutagen_tags import (
-    TAGGABLE_SUFFIXES,
-    TagError,
-    TagOutcome,
-    write_text_tags,
-)
+from app.integrations.mutagen_tags import TAGGABLE_SUFFIXES, TagError
 from app.integrations.ytdlp import (
     DownloadProgress,
     YtDlpDownloader,
@@ -87,6 +82,14 @@ from app.services.storage_service import (
     StorageTargetError,
 )
 from app.services.text_tags import TextTags, intended_text_tags
+from app.services.track_artwork import (
+    CoverResult,
+    new_thumbnail_stem,
+    prepare_track_cover,
+    stage_tagged_copy,
+    tag_editor,
+    wants_track_artwork,
+)
 from app.utils.filenames import plex_music_folder_name
 from app.utils.processes import ensure_process_terminated
 
@@ -123,6 +126,10 @@ _REMUX_FALLBACK_SAVED = (
 # Fixed text only: never the tag error detail, paths or tag values (§14).
 _TAG_FALLBACK_SAVED = (
     "Music tags could not be written — saved the file without the new tags."
+)
+# Fixed text only: never the image/FFmpeg/tag detail, paths or names (§14, M6.7).
+_ARTWORK_FALLBACK_SAVED = (
+    "Cover art could not be embedded — saved the file without it."
 )
 
 # Fixed text only: never the storage reason token, paths or names (§11). The
@@ -252,23 +259,17 @@ def build_app_library_catalog(
 
 
 def _text_tag_editor(
-    suffix: str, tags: TextTags, failures: list[TagError],
+    suffix: str, tags: TextTags | None, failures: list[TagError],
+    cover: bytes | None = None,
 ) -> Callable[[BinaryIO], bool]:
-    """Storage edit callback: keep the copy only when tags were written.
+    """Storage edit callback: keep the copy only when tags/cover were written.
 
     Only a typed ``TagError`` is captured (into ``failures``) and reported as
     "nothing kept", so storage still rechecks and pins the original. Genuine
-    I/O and every other error propagate unchanged.
+    I/O and every other error propagate unchanged. The optional M6.7
+    ``cover`` is embedded on the same candidate (``track_artwork``).
     """
-
-    def edit(candidate: BinaryIO) -> bool:
-        try:
-            return write_text_tags(candidate, suffix=suffix, tags=tags) is TagOutcome.WRITTEN
-        except TagError as exc:
-            failures.append(exc)
-            return False
-
-    return edit
+    return tag_editor(suffix, tags, failures, cover)
 
 
 def _post_processing_message(merging: bool, output: ConversionProfile | None) -> str:
@@ -442,6 +443,11 @@ class _JobExecution:
             nonlocal remux_fallback
             remux_fallback = True
 
+        # M6.7: this attempt's own thumbnail name (fresh, so a Retry never
+        # reuses an earlier file); only audio that can carry a cover asks.
+        thumbnail_stem = (
+            new_thumbnail_stem() if wants_track_artwork(selected.kind, output) else None
+        )
         media_file = await prepare_media(
             selected=selected,
             companion=companion,
@@ -456,6 +462,7 @@ class _JobExecution:
             before_merge=before_merge,
             output=output,
             original_remux=OriginalRemux(before_remux, record_remux_fallback),
+            thumbnail_stem=thumbnail_stem,
         )
 
         # Best-effort read-only measurement of the staged video; audio is never
@@ -480,33 +487,49 @@ class _JobExecution:
             if record.destination == MediaStorageType.PLEX_MUSIC.value else {}
         )
 
-        # M6.5 text tags (single audio only): a storage-owned staged copy is
-        # edited and verified; the prepared file itself is never touched.
-        # ``selection`` pins the chosen inode (tagged copy or the rechecked
-        # prepared file) until placement and cleanup are finished.
+        # M6.5 text tags and M6.7 track cover (single audio only): one
+        # storage-owned staged copy is edited and verified; the prepared file
+        # itself is never touched. ``selection`` pins the chosen inode (edited
+        # copy or the rechecked prepared file) until placement and cleanup
+        # are finished. A missing thumbnail is silent (normal text tagging);
+        # a broken one or a failed embed publishes the prepared output
+        # unchanged with only the fixed artwork warning.
         selection: StagedEditResult | None = None
         tag_fallback = False
+        artwork_fallback = False
         tags = intended_text_tags(normalized.source_metadata, source_title=normalized.title)
         if (
             selected.kind == "audio_only"
             and not remux_fallback
-            and tags is not None
             and media_file.suffix.lower() in TAGGABLE_SUFFIXES
         ):
-            await self._check_cancelled()
-            failures: list[TagError] = []
-            selection = await self._deps.storage.stage_edited_copy(
-                self._job_id, media_file,
-                _text_tag_editor(media_file.suffix, tags, failures),
-            )
-            if failures:
-                # Only a typed tag failure is optional: the intact prepared
-                # output is published instead. Details stay in the private log.
-                logger.warning(
-                    "text tagging failed: job_id=%s kind=%s detail=%s",
-                    self._job_id, failures[0].kind.value, failures[0].detail,
+            cover = CoverResult(None, False)
+            if thumbnail_stem is not None:
+                cover = await prepare_track_cover(
+                    storage=self._deps.storage, staging_key=self._job_id,
+                    stem=thumbnail_stem, ffmpeg=self._deps.ffmpeg,
+                    check_cancelled=self._check_cancelled,
+                    on_process_started=self._register_process,
                 )
-                tag_fallback = True
+            artwork_fallback = cover.failed
+            # A failed cover preparation skips tagging entirely: the prepared
+            # output is placed byte for byte through the normal path.
+            if not cover.failed and (tags is not None or cover.image is not None):
+                await self._check_cancelled()
+                edit = await stage_tagged_copy(
+                    self._deps.storage, self._job_id, media_file,
+                    tags=tags, cover=cover.image, make_editor=_text_tag_editor,
+                )
+                selection = edit.selection
+                for failure in edit.errors:
+                    # Only a typed tag failure is optional: the intact prepared
+                    # output is published instead. Details stay in the private log.
+                    logger.warning(
+                        "text tagging failed: job_id=%s kind=%s detail=%s",
+                        self._job_id, failure.kind.value, failure.detail,
+                    )
+                tag_fallback = edit.tags_failed
+                artwork_fallback = artwork_fallback or edit.cover_failed
 
         # Persisted opt-in (PRODUCT_SPEC §11): only a stored ``True`` asks the
         # storage boundary for the extra App Library copy; otherwise the
@@ -545,7 +568,7 @@ class _JobExecution:
         await self._complete(
             record, normalized, selected, placement, plan,
             remux_fallback=remux_fallback, tag_fallback=tag_fallback,
-            dimensions=dimensions,
+            artwork_fallback=artwork_fallback, dimensions=dimensions,
         )
         self._deps.storage.remove_staging(self._job_id)
 
@@ -626,6 +649,7 @@ class _JobExecution:
         *,
         remux_fallback: bool = False,
         tag_fallback: bool = False,
+        artwork_fallback: bool = False,
         dimensions: VideoDimensions | None = None,
     ) -> None:
         """Complete the job and write its Library catalog rows atomically.
@@ -645,7 +669,8 @@ class _JobExecution:
         ``remux_fallback`` adds the Original remux warning Activity inside the
         same transaction, after the catalog re-verification succeeded; it is
         published only once the completion has committed. ``tag_fallback``
-        adds the fixed text-tag warning the same way.
+        and ``artwork_fallback`` add the fixed text-tag and cover warnings
+        the same way.
 
         An opt-in extra App Library copy (``placement.library_copy``,
         PRODUCT_SPEC.md §11, ARCHITECTURE.md §35) is staged as a second
@@ -731,6 +756,7 @@ class _JobExecution:
             for enabled, message in (
                 (remux_fallback, _REMUX_FALLBACK_SAVED),
                 (tag_fallback, _TAG_FALLBACK_SAVED),
+                (artwork_fallback, _ARTWORK_FALLBACK_SAVED),
                 (copy_failed, _LIBRARY_COPY_FAILED),
             ):
                 if enabled:

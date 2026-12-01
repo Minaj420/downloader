@@ -152,6 +152,25 @@ class VideoDimensions(NamedTuple):
         return f"{self.short_edge}p"
 
 
+# M6.7 track cover: the real (magic-sniffed) image type picks one fixed
+# single-image pipe demuxer, so no playlist/concat/protocol demuxer can open.
+CoverInputFormat = Literal["jpeg", "png", "webp"]
+_COVER_DEMUXERS: dict[CoverInputFormat, str] = {
+    "jpeg": "jpeg_pipe", "png": "png_pipe", "webp": "webp_pipe",
+}
+# Decoder pixel cap (about 7000x7000) bounds memory for a small but huge image.
+COVER_MAX_INPUT_PIXELS = 50_000_000
+COVER_MAX_EDGE = 1000
+COVER_OUTPUT_LIMIT_BYTES = 4 * 1024 * 1024
+# Centre square crop with an even edge (yuvj420p), downscaled to at most
+# COVER_MAX_EDGE; never upscaled. Commas inside expressions are escaped.
+_COVER_FILTER = (
+    "crop=w=trunc(min(iw\\,ih)/2)*2:h=trunc(min(iw\\,ih)/2)*2,"
+    f"scale=w=min(iw\\,{COVER_MAX_EDGE}):h=min(ih\\,{COVER_MAX_EDGE}):flags=lanczos,"
+    "format=yuvj420p"
+)
+
+
 def _positive_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
@@ -183,12 +202,93 @@ class FFmpegProcessor:
         conversion_timeout_seconds: float = 3600.0,
         ffprobe_binary: str = "ffprobe",
         probe_timeout_seconds: float = 30.0,
+        cover_timeout_seconds: float = 30.0,
     ) -> None:
         self._binary = binary
         self._timeout_seconds = timeout_seconds
         self._conversion_timeout_seconds = conversion_timeout_seconds
         self._ffprobe_binary = ffprobe_binary
         self._probe_timeout_seconds = probe_timeout_seconds
+        self._cover_timeout_seconds = cover_timeout_seconds
+
+    async def square_cover(
+        self,
+        image: bytes,
+        image_format: CoverInputFormat,
+        on_process_started: Callable[[asyncio.subprocess.Process], None] | None = None,
+    ) -> bytes:
+        """Centre-crop one still ``image`` to a square JPEG (M6.7 track cover).
+
+        The caller passes already read, size-bounded bytes and their sniffed
+        type; FFmpeg reads them from stdin and writes the JPEG to stdout, so no
+        path is opened and no temporary file exists. Fixed argv: pipe-only
+        protocol whitelist, one fixed single-image demuxer, decoder pixel cap,
+        first frame only, ``-fs`` output cap and a timeout.
+
+        Raises ``FFmpegError``: ``BINARY_MISSING``; ``TIMEOUT``; ``FAILED``
+        with ``SPAWN``, ``EXIT_STATUS``, ``NO_OUTPUT`` or, for output above
+        ``COVER_OUTPUT_LIMIT_BYTES``, ``cause=None``. Cancellation terminates
+        and reaps the child and propagates. The returned bytes are not
+        validated as JPEG here.
+        """
+        command = [
+            self._binary, "-hide_banner", "-nostats", "-nostdin", "-loglevel", "error",
+            "-protocol_whitelist", "pipe",
+            "-max_pixels", str(COVER_MAX_INPUT_PIXELS),
+            "-f", _COVER_DEMUXERS[image_format], "-i", "pipe:0",
+            "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn",
+            "-vf", _COVER_FILTER,
+            "-c:v", "mjpeg", "-q:v", "2",
+            "-fs", str(COVER_OUTPUT_LIMIT_BYTES),
+            "-f", "mjpeg", "pipe:1",
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise FFmpegError(
+                FFmpegFailureKind.BINARY_MISSING,
+                detail=f"ffmpeg binary not found: {self._binary}",
+            ) from exc
+        except OSError as exc:
+            raise FFmpegError(
+                FFmpegFailureKind.FAILED,
+                detail=f"ffmpeg could not be started: {exc}",
+                cause=FFmpegFailureCause.SPAWN,
+            ) from exc
+        try:
+            if on_process_started is not None:
+                on_process_started(process)
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(image), timeout=self._cover_timeout_seconds
+            )
+        except TimeoutError:
+            await _terminate(process)
+            raise FFmpegError(
+                FFmpegFailureKind.TIMEOUT,
+                detail=f"ffmpeg exceeded {self._cover_timeout_seconds}s",
+            ) from None
+        except BaseException:
+            await _terminate(process)
+            raise
+        if process.returncode != 0:
+            tail = stderr[-_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
+            raise FFmpegError(
+                FFmpegFailureKind.FAILED, detail=tail, cause=FFmpegFailureCause.EXIT_STATUS
+            )
+        if not stdout:
+            raise FFmpegError(
+                FFmpegFailureKind.FAILED,
+                detail="ffmpeg produced no cover",
+                cause=FFmpegFailureCause.NO_OUTPUT,
+            )
+        if len(stdout) >= COVER_OUTPUT_LIMIT_BYTES:
+            raise FFmpegError(FFmpegFailureKind.FAILED, detail="ffmpeg cover exceeds limit")
+        return stdout
 
     async def probe_video_dimensions(
         self,

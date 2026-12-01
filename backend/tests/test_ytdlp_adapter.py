@@ -91,6 +91,50 @@ def test_download_child_bound_preserves_single_cli(
         assert "--playlist-items" not in args and "--" not in args
 
 
+@pytest.mark.parametrize("child_output", [False, True])
+def test_download_thumbnail_template_writes_own_item_thumbnail_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_output: bool,
+) -> None:
+    args_file = tmp_path / "args.txt"
+    monkeypatch.setenv("ARGS_FILE", str(args_file))
+    body = DOWNLOAD_SCRIPT.replace('out=""',
+        'for a in "$@"; do printf \'%s\\n\' "$a" >> "$ARGS_FILE"; done\nout=""')
+    downloader = YtDlpDownloader(binary=_write_script(tmp_path, "download", body))
+    thumb = str(tmp_path / "thumbnail-0123456789abcdef.%(ext)s")
+    produced = asyncio.run(downloader.download(
+        url="https://example.com/child?list=x", format_selector="native",
+        output_template=str(tmp_path / "media.%(ext)s"), on_progress=lambda _: None,
+        child_output=child_output, thumbnail_template=thumb,
+    ))
+    # The thumbnail is not a produced media file; the media template is last.
+    assert produced == [str(tmp_path / "media.mp4")]
+    args = args_file.read_text().splitlines()
+    index = args.index("--write-thumbnail")
+    assert args[index:index + 5] == [
+        "--write-thumbnail", "-o", f"thumbnail:{thumb}", "-o", str(tmp_path / "media.%(ext)s"),
+    ]
+    assert args.count("--write-thumbnail") == 1 and "--no-playlist" in args
+    assert not any("playlist" in a and "thumbnail" in a for a in args)
+    assert "--embed-thumbnail" not in args and "--convert-thumbnails" not in args
+    if child_output:
+        assert args[-4:] == ["--playlist-items", "1", "--", "https://example.com/child?list=x"]
+
+
+def test_download_without_thumbnail_template_keeps_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args_file = tmp_path / "args.txt"
+    monkeypatch.setenv("ARGS_FILE", str(args_file))
+    downloader = YtDlpDownloader(binary=_write_script(tmp_path, "yt-dlp", ARGS_SCRIPT))
+    asyncio.run(downloader.download(
+        url="https://example.com/watch?v=1", format_selector="f",
+        output_template="/tmp/x/media.%(ext)s", on_progress=lambda _: None,
+    ))
+    args = args_file.read_text().splitlines()
+    assert "--write-thumbnail" not in args
+    assert args.count("-o") == 1 and not any(a.startswith("thumbnail:") for a in args)
+
+
 @pytest.mark.parametrize("output", ["empty", "multiple", "unexpected", "outside"])
 def test_child_download_rejects_wrong_expected_output(tmp_path: Path, output: str) -> None:
     lines = {

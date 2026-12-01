@@ -36,12 +36,14 @@ from app.integrations.ffmpeg import (
     FFmpegFailureKind,
     VideoDimensions,
 )
+from app.integrations.mutagen_tags import TagError, TagErrorKind
 from app.models.analysis import AnalysisSession
 from app.models.jobs import ActivityEvent, DownloadJob
 from app.models.library import LibraryItem, MediaFile
 from app.repositories import jobs as job_repo
 from app.services import job_runner
 from app.services.job_runner import (
+    _ARTWORK_FALLBACK_SAVED,
     _REMUX_FALLBACK_SAVED,
     _TAG_FALLBACK_SAVED,
     RunnerDeps,
@@ -1303,6 +1305,281 @@ async def test_tag_fallback_warning_requires_committed_completion(
     assert warning_events(run) == []
     assert _TAG_FALLBACK_SAVED not in facts.messages
     assert "job.completed" not in [event["event"] for event in run.bus.events]
+
+
+# --- M6.7 track artwork ------------------------------------------------------------
+
+COVER = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"square cover" + b"\xff\xd9"
+PNG_THUMBNAIL = b"\x89PNG\r\n\x1a\n" + b"own track thumbnail"
+
+
+class Thumbnails:
+    """The stub download writes the item's own thumbnail; a stub crops it."""
+
+    def __init__(
+        self, data: bytes | None = PNG_THUMBNAIL, *, extension: str = "png",
+        cover: bytes = COVER, error: BaseException | None = None,
+        on_cover: Callable[[SingleRun], None] | None = None, symlink: bool = False,
+    ) -> None:
+        self.data, self.extension, self.cover = data, extension, cover
+        self.error, self.on_cover, self.symlink = error, on_cover, symlink
+        self.downloads: list[dict[str, Any]] = []
+        self.covers: list[tuple[bytes, str]] = []
+
+    def install(self, run: SingleRun) -> None:
+        original = run.media.download
+
+        async def download(**kwargs: Any) -> list[str]:
+            self.downloads.append(kwargs)
+            produced = await original(**kwargs)
+            template = kwargs.get("thumbnail_template")
+            if template is not None and self.data is not None:
+                target = Path(template.replace("%(ext)s", self.extension))
+                if self.symlink:
+                    outside = run.staging.parent / "outside.png"
+                    outside.write_bytes(self.data)
+                    target.symlink_to(outside)
+                else:
+                    target.write_bytes(self.data)
+            return produced
+
+        async def square_cover(
+            image: bytes, image_format: str, on_process_started: Any = None,
+        ) -> bytes:
+            self.covers.append((image, image_format))
+            if self.on_cover is not None:
+                self.on_cover(run)
+            if self.error is not None:
+                raise self.error
+            return self.cover
+
+        run.media.download = download  # type: ignore[method-assign]
+        run.media.square_cover = square_cover  # type: ignore[attr-defined]
+
+    def template(self) -> str | None:
+        [download] = self.downloads
+        return cast(str | None, download.get("thumbnail_template"))
+
+
+def front_covers(path: Path) -> list[bytes]:
+    return [picture.data for picture in FLAC(path).pictures if picture.type == 3]
+
+
+def assert_own_thumbnail_requested(run: SingleRun, thumbnails: Thumbnails) -> None:
+    template = thumbnails.template()
+    assert template is not None
+    path = Path(template)
+    assert path.parent == run.staging / "job"
+    assert re.fullmatch(r"thumbnail-[0-9a-f]{16}\.%\(ext\)s", path.name), path.name
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("metadata, title", [(METADATA, "Şarkı"), (None, None)],
+                         ids=["with_metadata", "without_metadata"])
+async def test_single_audio_embeds_its_own_thumbnail_as_front_cover(
+    tmp_path: Path, metadata: SourceMetadata | None, title: str | None,
+) -> None:
+    thumbnails = Thumbnails()
+    run, facts = await execute_run(
+        tmp_path, FLAC_AUDIO, "a", None, prepare=both(flac_download(), thumbnails.install),
+        metadata=metadata,
+    )
+    assert (facts.record.status, facts.record.final_path) == (
+        "completed", f"audio/{TITLE}.flac"), facts.record.error_detail
+    assert_own_thumbnail_requested(run, thumbnails)
+    assert thumbnails.covers == [(PNG_THUMBNAIL, "png")]
+    published = run.library / "audio" / f"{TITLE}.flac"
+    assert front_covers(published) == [COVER]
+    audio = FLAC(published)
+    assert (audio["title"] if "title" in audio else None) == ([title] if title else None)
+    assert facts.warnings == [] and warning_events(run) == []
+    assert not (run.staging / "job").exists()  # thumbnail cleaned with the staging
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("broken", [False, True], ids=["embedded", "cover_failed"])
+async def test_selected_conversion_target_carries_the_cover_and_is_kept_on_failure(
+    tmp_path: Path, broken: bool,
+) -> None:
+    def converted_flac(run: SingleRun) -> None:
+        run.media.convert_bytes = tiny_flac()
+
+    formats = [fmt("a", AUDIO, audio="opus", bitrate=160.0)]
+    thumbnails = Thumbnails(
+        error=FFmpegError(FFmpegFailureKind.TIMEOUT, "slow") if broken else None)
+    run, facts = await execute_run(
+        tmp_path, formats, "a", "flac", prepare=both(converted_flac, thumbnails.install),
+    )
+    # The ready explicit target is published, never the pre-conversion source.
+    assert (facts.record.status, facts.record.final_path) == ("completed", f"audio/{TITLE}.flac")
+    assert run.published_files() == [run.library / "audio" / f"{TITLE}.flac"]
+    assert run.media.calls == ["download:raw-a", "convert:flac"]
+    published = run.library / "audio" / f"{TITLE}.flac"
+    if broken:
+        assert published.read_bytes() == tiny_flac()
+        assert [warning.message for warning in facts.warnings] == [_ARTWORK_FALLBACK_SAVED]
+    else:
+        assert front_covers(published) == [COVER]
+        assert facts.warnings == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("thumbnails", [
+    Thumbnails(error=FFmpegError(
+        FFmpegFailureKind.FAILED, "/secret/raw stderr", cause=FFmpegFailureCause.EXIT_STATUS)),
+    Thumbnails(b"GIF89a not a supported thumbnail", extension="jpg"),
+    Thumbnails(cover=b"\xff\xd8\xff truncated"),
+], ids=["ffmpeg_failed", "unrecognised", "incomplete_output"])
+async def test_broken_thumbnail_publishes_prepared_target_unchanged_with_a_fixed_warning(
+    tmp_path: Path, thumbnails: Thumbnails,
+) -> None:
+    edits: list[Path] = []
+
+    def converted_flac(run: SingleRun) -> None:
+        run.media.convert_bytes = tiny_flac()
+
+    run, facts = await execute_run(
+        tmp_path, OPUS_AUDIO, "a", "flac",
+        prepare=both(converted_flac, spy_tagging(edits), thumbnails.install),
+        metadata=METADATA,
+    )
+    assert facts.record.status == "completed", facts.record.error_detail
+    # Cover preparation failed: no tag write at all; the ready explicit
+    # target is published byte for byte through the normal placement.
+    assert edits == []
+    assert run.published_files() == [run.library / "audio" / f"{TITLE}.flac"]
+    assert (run.library / "audio" / f"{TITLE}.flac").read_bytes() == tiny_flac()
+    assert _TAG_FALLBACK_SAVED not in facts.messages
+    [warning] = facts.warnings
+    assert (warning.message, warning.details_json) == (_ARTWORK_FALLBACK_SAVED, None)
+    assert "/" not in _ARTWORK_FALLBACK_SAVED and "secret" not in _ARTWORK_FALLBACK_SAVED
+    # Written in the completion transaction and published before job.completed.
+    assert warning_events(run) == [_ARTWORK_FALLBACK_SAVED]
+    assert [event["event"] for event in run.bus.events][-2:] == [
+        "activity.created", "job.completed"]
+
+
+@pytest.mark.anyio
+async def test_missing_thumbnail_is_silent_and_tags_are_still_written(tmp_path: Path) -> None:
+    thumbnails = Thumbnails(None)
+    run, facts = await execute_run(
+        tmp_path, FLAC_AUDIO, "a", None, prepare=both(flac_download(), thumbnails.install),
+        metadata=METADATA,
+    )
+    assert facts.record.status == "completed"
+    assert_own_thumbnail_requested(run, thumbnails)
+    assert thumbnails.covers == []
+    published = run.library / "audio" / f"{TITLE}.flac"
+    assert FLAC(published)["title"] == ["Şarkı"] and front_covers(published) == []
+    assert facts.warnings == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["wav", "video"])
+async def test_wav_and_video_never_request_or_embed_a_thumbnail(
+    tmp_path: Path, case: str,
+) -> None:
+    thumbnails = Thumbnails()
+    if case == "wav":
+        formats, profile = [fmt("a", AUDIO, audio="aac")], "wav"
+    else:
+        formats, profile = [fmt("a", MUXED, video="h264", audio="aac")], None
+    run, facts = await execute_run(
+        tmp_path, formats, "a", profile, prepare=thumbnails.install, metadata=METADATA,
+    )
+    assert facts.record.status == "completed", facts.record.error_detail
+    assert thumbnails.template() is None and thumbnails.covers == []
+    assert facts.warnings == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["remux_fallback", "webm"])
+async def test_original_webm_outputs_are_never_given_a_cover(tmp_path: Path, case: str) -> None:
+    thumbnails = Thumbnails()
+    if case == "remux_fallback":
+        formats, steps = OPUS_AUDIO, [remux_fails(exit_status())]
+    else:
+        def webm(run: SingleRun) -> None:
+            run.media.download_ext = "webm"
+
+        formats, steps = [fmt("a", AUDIO, audio="vorbis")], [webm]
+    run, facts = await execute_run(
+        tmp_path, formats, "a", None, prepare=both(*steps, thumbnails.install),
+        metadata=METADATA,
+    )
+    assert facts.record.status == "completed", facts.record.error_detail
+    assert facts.record.final_path == f"audio/{TITLE}.webm"
+    assert thumbnails.covers == []
+    expected = [_REMUX_FALLBACK_SAVED] if case == "remux_fallback" else []
+    assert [warning.message for warning in facts.warnings] == expected
+
+
+@pytest.mark.anyio
+async def test_user_cancel_during_cover_processing_publishes_nothing(tmp_path: Path) -> None:
+    def cancel(run: SingleRun) -> None:
+        run.cancel.set()
+
+    thumbnails = Thumbnails(
+        error=FFmpegError(FFmpegFailureKind.FAILED, "", cause=FFmpegFailureCause.EXIT_STATUS),
+        on_cover=cancel,
+    )
+    run, facts = await execute_run(
+        tmp_path, FLAC_AUDIO, "a", None, prepare=both(flac_download(), thumbnails.install),
+        metadata=METADATA,
+    )
+    assert (facts.record.status, facts.record.error_code) == ("cancelled", "cancelled")
+    assert_nothing_published(run, facts)
+    assert _ARTWORK_FALLBACK_SAVED not in facts.messages
+    assert (run.staging / "job" / STAGED_FLAC).read_bytes() == tiny_flac()
+    assert not [name for name in staged_names(run) if name.startswith(".edit-")]
+
+
+@pytest.mark.anyio
+async def test_symlinked_thumbnail_fails_closed_without_publishing(tmp_path: Path) -> None:
+    thumbnails = Thumbnails(symlink=True)
+    run, facts = await execute_run(
+        tmp_path, FLAC_AUDIO, "a", None, prepare=both(flac_download(), thumbnails.install),
+        metadata=METADATA,
+    )
+    assert_failed_unpublished(run, facts, "internal_error")
+    assert thumbnails.covers == []
+    assert (tmp_path / "outside.png").read_bytes() == PNG_THUMBNAIL
+
+
+@pytest.mark.anyio
+async def test_failed_cover_embed_publishes_prepared_target_unchanged_without_text_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    editors: list[Any] = []
+    results: list[tuple[bool, tuple[int, int]]] = []
+
+    def cover_refusing(suffix: str, tags: Any, failures: Any, cover: Any = None) -> Any:
+        editors.append(cover)
+
+        def refuse(handle: Any) -> bool:
+            handle.write(b"half")  # a failed candidate is never published
+            failures.append(TagError(TagErrorKind.VERIFY, "cover re-read differs"))
+            return False
+
+        return refuse
+
+    def converted_flac(run: SingleRun) -> None:
+        run.media.convert_bytes = tiny_flac()
+
+    monkeypatch.setattr(job_runner, "_text_tag_editor", cover_refusing)
+    run, facts = await execute_run(
+        tmp_path, OPUS_AUDIO, "a", "flac",
+        prepare=both(converted_flac, spy_tagging([], results=results), Thumbnails().install),
+        metadata=METADATA,
+    )
+    assert facts.record.status == "completed", facts.record.error_detail
+    # One combined attempt only; the rechecked prepared target was selected.
+    assert editors == [COVER]
+    assert [edited for edited, _ in results] == [False]
+    assert run.published_files() == [run.library / "audio" / f"{TITLE}.flac"]
+    assert (run.library / "audio" / f"{TITLE}.flac").read_bytes() == tiny_flac()
+    assert [warning.message for warning in facts.warnings] == [_ARTWORK_FALLBACK_SAVED]
+    assert warning_events(run) == [_ARTWORK_FALLBACK_SAVED]
 
 
 # --- plan validation before any media I/O -----------------------------------------
