@@ -789,20 +789,37 @@ def test_interrupted_termination_on_timeout_kills_child_and_removes_output(
     monkeypatch.setattr(ffmpeg_module, "ensure_process_terminated", cancelled_termination)
     started = tmp_path / "started"
     binary = _write_script(tmp_path, "ffmpeg", PARTIAL_SLOW_SCRIPT.format(started=started))
-    processor = FFmpegProcessor(binary=binary, conversion_timeout_seconds=0.5)
+    # The production wait_for limit is only a wide safety bound; the timeout
+    # itself is triggered below, after the real child wrote output and marker.
+    processor = FFmpegProcessor(binary=binary, conversion_timeout_seconds=60.0)
     source, output = _convert_paths(tmp_path, "wav")
     seen: list[asyncio.subprocess.Process] = []
+    precondition_errors: list[BaseException] = []
+
+    def on_started(process: asyncio.subprocess.Process) -> None:
+        seen.append(process)
+
+        async def timeout_after_partial_output() -> tuple[bytes, bytes]:
+            try:
+                await _wait_for_started(started)
+                assert output.read_text() == "partial"
+            except BaseException as exc:  # reported after the run, not masked
+                precondition_errors.append(exc)
+            raise TimeoutError
+
+        monkeypatch.setattr(process, "communicate", timeout_after_partial_output)
 
     async def run() -> None:
         try:
             with pytest.raises(asyncio.CancelledError):
-                await processor.convert(source, output, "wav", on_process_started=seen.append)
+                await processor.convert(source, output, "wav", on_process_started=on_started)
             _assert_reaped_now(seen[0])
         finally:
             await _reap_leftovers(seen)
 
     asyncio.run(run())
 
+    assert not precondition_errors, precondition_errors
     assert started.exists()
     assert not output.exists()
     assert source.read_text() == "source-media"

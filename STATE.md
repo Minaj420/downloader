@@ -6,7 +6,7 @@
 - M6.5 kapandı: metin etiketi, sunum UI ve temel hata metinleri; bu kapsamda plansız v0.1 zorunluluğu yok.
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
 ## Sıradaki iş
-- M7-PlexLayout: kullanıcı onaylı tek ek tur (0010 rollback testi) ve Unicode düzeltmesi GPT review ve hedefli kontrollerden geçti. Kapanış için güncel tam gate ve Unicode Compose smoke bekliyor. Should-fix: Retry test adındaki mevcut klasörün yeniden kullanımı iddiası.
+- M7-PlexLayout: 0010 ve Unicode review/hedefli PASS; kullanıcı Unicode için otomatik testi yeterli buldu. FFmpeg kesilen sonlandırma testi düzeldi (99 hedefli test ve review PASS); sırada tam gate. Should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
 - GitHub sayfası: README/smoke güncellemesi yerelde hazır, push yapılmadı. Bir sonraki oturumda About açıklaması ve konularına dön; yeni talimata kadar Opus kullanma.
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.
@@ -55,7 +55,7 @@
 - 2026-11-17 kullanıcı Fedora Compose Q18 PASS: single/collection5.5s, idle0.8s, Exit0/OOMfalse, exec doğrulandı.
 - Mix4 sabit seçim/completed korundu, auto-resume yok, Retry46→48; MKV VP9/Opus200s tam decode kullanıcı PASS.
 - Host RPM Fusion FFmpeg smoke 23 PASS/0 SKIP; container libx264 ayrıca görüldü. Sonraki skip'i bildir.
-- 2026-12-01 macOS M7 gate 8/8 PASS: backend 3573 geçti/30 atlandı/4 uyarı; frontend 423 test, kontrast 20/20. Önceki Library Retry refetch hatası raporlanmadı; ilgili test ayrıca doğrulanmadı. Yerel gate, Compose smoke değil.
+- 2026-12-01 yerel macOS M7 gate 7/8: backend 3737 geçti/30 atlandı/1 başarısız/4 uyarı; FFmpeg zaman aşımı testinde başlangıç işareti oluşmadı. Frontend 427 test ve kontrast 20/20 PASS. Compose smoke değil.
 ## Bilinen riskler
 - Accepted: YouTube'da aynı gerçek başlık ve eksik availability yanlışlıkla elenebilir. Queue Retry hatası yüzey kaybolunca tekrar seslendirilebilir.
 - Accepted: smoke idle kontrolü atomik değil; testte başka iş başlatılmaz; kullanıcı ağ/restart kurtarma PASS.
