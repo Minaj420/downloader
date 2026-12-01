@@ -17,6 +17,7 @@
 - M9-C Replace / Keep Both choice surface (§16)
 - mobile polish beyond basic usability (§34; basic phone usability stays v0.1, §31)
 - M9-L Library detail extras: thumbnail, extractor/source, membership (§20)
+- Library multi-selection delete (§21)
 - Light/Dark/System theme selector (§33)
 - K2 `sessionStorage` draft restore (§6)
 - analysis `Load 25 more` / `Show all` (§10); v0.1 keeps the first 25 items and the 200 selected-item cap
@@ -913,6 +914,16 @@ The interface must make the difference between these operations obvious.
 - Unknown result: a network failure, an untyped or unrecognised error (even one flagged retryable), or a catalog commit failure after the file was deleted may already have removed the file. It offers no destructive retry; it offers a read-only check of the Library state (one read, never a delete). That item and copy stay blocked as a Delete File target in this browser session (in memory, until the page is reloaded), across item selection, leaving and returning to Library, rerenders and operations on other copies. A check that still lists the copy does not unblock it, because the file may already be gone. Other copies stay deletable by explicit choice.
 - A failed catalog-only removal may be retried directly, because it does not touch files. A failed Library refresh after a successful file delete retries only the read.
 - Shared-path message (finding 4): the shared-reference 409 tells the user to remove the other Library entries that reference the file first. Code, status and non-retryability are unchanged, and the message names no path. This explains the guard and is not a bypass.
+
+## Library multi-selection delete (approved user decision; v0.2; planned, not implemented)
+
+The user can manually select several Library items and confirm once. The single-item behaviour and safety checks above stay unchanged.
+
+- Default (catalog-only): confirm removes only the selected catalog entries and leaves every file on disk.
+- Optional physical delete: the confirmation lists the exact copies of the selected items, grouped by destination. The user explicitly chooses which copies to delete; Plex copies are never preselected. App Library and Plex copies may both be chosen in the same confirmation.
+- Unselected copies remain. In this mode an item disappears from the Library only when its last physical copy is deleted.
+- Failures are displayed separately from successes.
+- There is no `Clear All`.
 
 ---
 
