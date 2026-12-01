@@ -192,6 +192,11 @@ export interface CreateCollectionJobRequest {
   destination: JobDestination;
   /** Opt-in extra App Library copy; sent only as true, omitted otherwise. */
   library_copy?: true;
+  /**
+   * Opt-in `Save selected tracks to one album folder` (Plex Music audio
+   * collections only); sent only as true, omitted otherwise.
+   */
+  group_album_folder?: true;
 }
 
 export type CreateJobRequest = CreateSingleJobRequest | CreateCollectionJobRequest;

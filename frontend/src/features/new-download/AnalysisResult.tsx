@@ -58,6 +58,11 @@ interface AnalysisResultProps {
   /** Effective opt-in for an extra App Library copy (Plex destinations only). */
   libraryCopy: boolean;
   onToggleLibraryCopy: (checked: boolean) => void;
+  /** Plex Music audio collection: the album folder opt-in is shown. */
+  offersGroupAlbumFolder: boolean;
+  /** Effective `Save selected tracks to one album folder` opt-in. */
+  groupAlbumFolder: boolean;
+  onToggleGroupAlbumFolder: (checked: boolean) => void;
   onDownload: () => void;
   onUseDetectedPlatform: (platform: string) => void;
 }
@@ -98,6 +103,9 @@ export function AnalysisResult({
   onSelectDestination,
   libraryCopy,
   onToggleLibraryCopy,
+  offersGroupAlbumFolder,
+  groupAlbumFolder,
+  onToggleGroupAlbumFolder,
   onDownload,
   onUseDetectedPlatform,
 }:AnalysisResultProps) {
@@ -428,6 +436,17 @@ export function AnalysisResult({
                   onChange={(event) => onToggleLibraryCopy(event.target.checked)}
                 />
                 Keep a copy in App Library
+              </label>
+            )}
+            {offersGroupAlbumFolder && (
+              <label className="destination-option">
+                <input
+                  type="checkbox"
+                  checked={groupAlbumFolder}
+                  disabled={selectionPending}
+                  onChange={(event) => onToggleGroupAlbumFolder(event.target.checked)}
+                />
+                Save selected tracks to one album folder
               </label>
             )}
           </fieldset>

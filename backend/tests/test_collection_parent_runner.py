@@ -22,6 +22,7 @@ from app.services.collection_persistence import (
     stage_collection_retry,
 )
 from app.services.job_runner import _REMUX_FALLBACK_SAVED, _TAG_FALLBACK_SAVED
+from tests.plex_folder_ids import map_legacy_plex_folder_ids
 from tests.test_collection_cancel import RecordingBus, checkpoint, runtime
 from tests.test_collection_child_runner import (
     UNSUPPORTED_OPUS,
@@ -36,6 +37,12 @@ from tests.test_prepared_media import source
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def legacy_plex_folder_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Readable fixture IDs ("parent", "child-2"); see tests/plex_folder_ids.py.
+    map_legacy_plex_folder_ids(monkeypatch)
 
 
 async def seed(h: Harness, children: list[JobItem], **values: Any) -> None:

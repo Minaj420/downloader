@@ -64,6 +64,7 @@ from app.services.storage_service import StorageService
 from app.utils.datetime import utc_isoformat
 
 SKIP_EXISTING_POLICY = "skip"
+PLEX_MUSIC_DESTINATION = "plex_music"
 HISTORY_DEFAULT_LIMIT = 50
 HISTORY_MAX_LIMIT = 100
 CLEAR_PREVIEW_TTL_SECONDS = 600.0
@@ -158,6 +159,7 @@ class JobService:
         collection_profile: CollectionProfile | None = None,
         output_profile: OutputProfile | None = None,
         library_copy: bool = False,
+        group_album_folder: bool = False,
     ) -> DownloadJob:
         # Destination rules are enforced here, independent of the UI
         # (PRODUCT_SPEC §11): only known destinations; a Plex destination
@@ -166,6 +168,10 @@ class JobService:
             raise JobError(JobErrorCode.INVALID_DESTINATION)
         # The extra App Library copy needs a Plex primary destination.
         if library_copy and destination not in PLEX_DESTINATION_MEDIA_KINDS:
+            raise JobError(JobErrorCode.INVALID_DESTINATION)
+        # `Save selected tracks to one album folder` needs Plex Music; the
+        # collection/audio part is checked once the source kind is known.
+        if group_album_folder and destination != PLEX_MUSIC_DESTINATION:
             raise JobError(JobErrorCode.INVALID_DESTINATION)
         if destination != APP_LIBRARY_DESTINATION and (
             self._storage is None or not self._storage.destination_selectable(destination)
@@ -234,6 +240,9 @@ class JobService:
         # Plex Music: audio only; Plex Videos: video only (single and collection).
         if not destination_allows_media_kind(destination, media_kind or ""):
             raise JobError(JobErrorCode.INVALID_DESTINATION)
+        # The album folder option exists only for Plex Music audio collections.
+        if group_album_folder and (not is_collection or media_kind != "audio"):
+            raise JobError(JobErrorCode.INVALID_DESTINATION)
         if selected is not None and output != ORIGINAL_OUTPUT_PROFILE:
             # Same pure plan the runner uses: an incompatible single source
             # fails before any row, Activity, publish or notify. Collection
@@ -262,8 +271,8 @@ class JobService:
             conflict_policy=SKIP_EXISTING_POLICY,
             keep_app_copy=False,
             library_copy_requested=library_copy,
-            # M7-PlexLayout grouped option: no caller can request it yet.
-            plex_music_grouped=False,
+            # Written once here; Retry, recovery and settlement never change it.
+            plex_music_grouped=group_album_folder,
             status=JobStatus.QUEUED.value,
             progress_percent=0.0,
             created_at=now,

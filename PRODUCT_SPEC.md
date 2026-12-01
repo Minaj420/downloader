@@ -450,7 +450,7 @@ Save to
 ☐ Keep a copy in App Library
 ```
 
-**Destination and media kind (approved user decision, M7-PlexDownload).** For single and collection downloads alike, Plex Music accepts audio only and Plex Videos video only; App Library accepts both and stays the default. A collection follows its explicit Audio/Video mode. The backend enforces this independent of the UI. A Plex destination is selectable only when it is configured and passed this startup's write check (§23); otherwise the request is rejected explicitly. That startup result is no guarantee of a later write: an actual write failure is reported clearly without exposing paths. Current behaviour (implemented): the file is placed flat directly under the configured Plex root (no created folders, no App Library fallback, existing files are never overwritten); the approved Plex Music plan below (planned, not implemented) changes only the new Plex Music audio layout. Retry and restart recovery keep the job's destination. When the mode or the draft changes so that a chosen Plex destination no longer fits, the UI returns to App Library.
+**Destination and media kind (approved user decision, M7-PlexDownload).** For single and collection downloads alike, Plex Music accepts audio only and Plex Videos video only; App Library accepts both and stays the default. A collection follows its explicit Audio/Video mode. The backend enforces this independent of the UI. A Plex destination is selectable only when it is configured and passed this startup's write check (§23); otherwise the request is rejected explicitly. That startup result is no guarantee of a later write: an actual write failure is reported clearly without exposing paths. Current behaviour (implemented): Plex Videos files are placed flat directly under the configured Plex root; new Plex Music audio files go into their own subfolder under the configured Plex Music root per "Plex Music folder layout" below (no App Library fallback, existing files are never overwritten). Retry and restart recovery keep the job's destination. When the mode or the draft changes so that a chosen Plex destination no longer fits, the UI returns to App Library.
 
 ## App Library
 
@@ -460,7 +460,7 @@ Stores the physical media inside Downloader-managed storage.
 
 The final processed media is placed into the mounted Plex Music library.
 
-**Plex Music folder layout (approved user decision, M7-PlexLayout; planned, not implemented).** The current flat placement described above stays in effect until this plan is implemented.
+**Plex Music folder layout (approved user decision, M7-PlexLayout; implemented).**
 
 - By default, each new Plex Music audio download goes into its own subfolder. This applies to single tracks and to tracks of collections.
 - Plex Music collections only: an explicit, default-off user option `Save selected tracks to one album folder` makes the selected tracks of that single job be written to the same folder. The user does not need to select the whole album. For a mixed list, if the user turns the option on, all selected tracks are written together and Plex may show them as one album.

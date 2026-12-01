@@ -120,6 +120,8 @@ export function NewDownloadPage() {
     destination: JobDestination;
     // Opt-in extra App Library copy; lives and dies with this selection.
     libraryCopy: boolean;
+    // Opt-in Plex Music album folder (audio collections); same lifecycle.
+    groupAlbumFolder: boolean;
   } | null>(null);
   // Remembered choices read once per analysis result object (so a repeated
   // analysis id still re-reads). Explicit resets below clear parts of it, so
@@ -356,16 +358,32 @@ export function NewDownloadPage() {
     destination !== DEFAULT_JOB_DESTINATION &&
     liveDestination === destination &&
     destinationSelection?.libraryCopy === true;
+  // `Save selected tracks to one album folder` is offered only for an
+  // effective Plex Music destination with an audio collection (PRODUCT_SPEC
+  // §11); otherwise it is hidden and never sent.
+  const offersGroupAlbumFolder =
+    destination === "plex_music" &&
+    analyze.data?.content_type === "collection" &&
+    outputKind === "audio";
+  const groupAlbumFolder =
+    offersGroupAlbumFolder &&
+    liveDestination === destination &&
+    destinationSelection?.groupAlbumFolder === true;
 
   const handleSelectDestination = (target: JobDestination) => {
     const result = analyze.data;
     if (result == null || analyze.isPending || createJob.isPending || createPending.current ||
       !destinationAvailable(target)) return;
-    // Choosing any destination (even the same Plex one) starts without opt-in.
+    // Choosing any destination (even the same Plex one) starts without opt-ins.
     setDestinationSelection(
       target === DEFAULT_JOB_DESTINATION
         ? null
-        : { analysisId: result.analysis_id, destination: target, libraryCopy: false },
+        : {
+            analysisId: result.analysis_id,
+            destination: target,
+            libraryCopy: false,
+            groupAlbumFolder: false,
+          },
     );
   };
 
@@ -373,7 +391,24 @@ export function NewDownloadPage() {
     const result = analyze.data;
     if (result == null || analyze.isPending || createJob.isPending || createPending.current ||
       destination === DEFAULT_JOB_DESTINATION) return;
-    setDestinationSelection({ analysisId: result.analysis_id, destination, libraryCopy: checked });
+    setDestinationSelection({
+      analysisId: result.analysis_id,
+      destination,
+      libraryCopy: checked,
+      groupAlbumFolder,
+    });
+  };
+
+  const handleToggleGroupAlbumFolder = (checked: boolean) => {
+    const result = analyze.data;
+    if (result == null || analyze.isPending || createJob.isPending || createPending.current ||
+      !offersGroupAlbumFolder) return;
+    setDestinationSelection({
+      analysisId: result.analysis_id,
+      destination,
+      libraryCopy,
+      groupAlbumFolder: checked,
+    });
   };
 
   const handleSelectVideoCeiling = (ceiling: CollectionVideoCeiling | null) => {
@@ -614,6 +649,7 @@ export function NewDownloadPage() {
           output_profile: outputProfile,
           destination,
           ...(libraryCopy ? { library_copy: true as const } : {}),
+          ...(groupAlbumFolder ? { group_album_folder: true as const } : {}),
         },
         { onSuccess: handleCreated, onSettled: releaseCreate },
       );
@@ -904,6 +940,9 @@ export function NewDownloadPage() {
           onSelectDestination={handleSelectDestination}
           libraryCopy={libraryCopy}
           onToggleLibraryCopy={handleToggleLibraryCopy}
+          offersGroupAlbumFolder={offersGroupAlbumFolder}
+          groupAlbumFolder={groupAlbumFolder}
+          onToggleGroupAlbumFolder={handleToggleGroupAlbumFolder}
           onToggleCollectionItem={handleToggleCollectionItem}
           onSelectAllCollectionItems={handleSelectAllCollectionItems}
           onDeselectAllCollectionItems={handleDeselectAllCollectionItems}

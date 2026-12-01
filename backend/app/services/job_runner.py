@@ -87,6 +87,7 @@ from app.services.storage_service import (
     StorageTargetError,
 )
 from app.services.text_tags import TextTags, intended_text_tags
+from app.utils.filenames import plex_music_folder_name
 from app.utils.processes import ensure_process_terminated
 
 logger = logging.getLogger(__name__)
@@ -504,6 +505,14 @@ class _JobExecution:
         copy_option: dict[str, Any] = (
             {"library_copy": True} if record.library_copy_requested is True else {}
         )
+        # Plex Music folder layout (PRODUCT_SPEC §11, ARCHITECTURE §31): a new
+        # Plex Music placement goes into this job's own folder, recomputed from
+        # the persisted job ID and title (no stored path), so Retry and restart
+        # reuse it. Other destinations keep the legacy call shape.
+        folder_option: dict[str, Any] = (
+            {"plex_folder": plex_music_folder_name("job", record.id, record.title)}
+            if record.destination == MediaStorageType.PLEX_MUSIC.value else {}
+        )
         try:
             await self._check_cancelled()
             await self._set_status(JobStatus.FINALIZING, "Finalizing")
@@ -522,6 +531,7 @@ class _JobExecution:
                 # Persisted job destination; no fallback to another root.
                 destination=record.destination,
                 **copy_option,
+                **folder_option,
             )
         finally:
             if selection is not None:

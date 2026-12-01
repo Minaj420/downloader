@@ -21,6 +21,7 @@ from app.services.event_bus import EventBus
 from app.services.job_runner import RunnerDeps
 from app.services.job_service import JobService
 from app.services.queue_manager import QueueManager
+from tests.plex_folder_ids import map_legacy_plex_folder_ids
 from tests.test_collection_child_runner import Harness, _plex_harness
 from tests.test_collection_persistence import complete, placed, snapshot
 from tests.test_collection_repository import child, factory, parent
@@ -29,6 +30,20 @@ from tests.test_collection_repository import child, factory, parent
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def legacy_plex_folder_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Readable fixture IDs ("parent", "child-2"); see tests/plex_folder_ids.py.
+    map_legacy_plex_folder_ids(monkeypatch)
+
+
+def _visible_files(root: Path) -> list[str]:
+    """Visible (non-hidden) regular files below ``root``, relative paths."""
+    return sorted(
+        str(path.relative_to(root)) for path in root.rglob("*")
+        if path.is_file() and not path.name.startswith(".")
+    )
 
 
 class RecordingBus(EventBus):
@@ -631,8 +646,9 @@ async def test_cancel_commit_holding_gate_prevents_any_opt_in_publication(
         assert gate.locked() and not h.adapters.cancel.is_set()
         go.set()
         await asyncio.wait_for(gate.entering.wait(), 5)  # Storage waits for the gate.
-        # Only storage's own hidden temporary copy exists; nothing is visible.
-        assert [n for n in os.listdir(music) if not n.startswith(".")] == []
+        # Only storage's own hidden temporary copy exists; nothing is visible
+        # (the child's Plex Music item folder itself is an accepted residual).
+        assert _visible_files(music) == []
         release_commit.set()
         result = await asyncio.wait_for(request, 5)
         outcome = (await asyncio.gather(attempt, return_exceptions=True))[0]
@@ -643,7 +659,9 @@ async def test_cancel_commit_holding_gate_prevents_any_opt_in_publication(
             rows = (await session.scalars(select(JobItem).order_by(JobItem.source_order))).all()
         assert [r.status for r in rows] == ["failed", "cancelled", "cancelled"]
         assert await catalog(h) == ([], [], ["real", None, None])
-        assert os.listdir(music) == []
+        # Accepted residual (ARCHITECTURE §31): at most an empty item folder.
+        assert _visible_files(music) == []
+        assert all(not os.listdir(music / name) for name in os.listdir(music))
         assert list((h.storage.library_root / "audio").iterdir()) == []
         # Nothing partial was published; the staged output stays for Retry.
         assert (tmp_path / "staging" / "child-2").exists()

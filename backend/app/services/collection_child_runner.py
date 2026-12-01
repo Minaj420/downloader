@@ -28,6 +28,7 @@ from app.domain.jobs import (
     destination_allows_media_kind,
     output_profile_allowed,
 )
+from app.domain.library import MediaStorageType
 from app.domain.platforms import detect_platform
 from app.integrations.ffmpeg import FFmpegError, FFmpegProcessor
 from app.integrations.mutagen_tags import TAGGABLE_SUFFIXES, TagError
@@ -59,8 +60,24 @@ from app.services.storage_service import (
     StorageService,
 )
 from app.services.text_tags import intended_text_tags
+from app.utils.filenames import plex_music_folder_name
 
 logger = logging.getLogger(__name__)
+
+_PLEX_MUSIC_DESTINATION = MediaStorageType.PLEX_MUSIC.value
+
+
+def _plex_music_folder(parent: DownloadJob, child: JobItem) -> str:
+    """Plex Music folder of one child (PRODUCT_SPEC §11, ARCHITECTURE §31).
+
+    Recomputed from persisted identity and title only (no stored path), so
+    Retry and restart recovery reuse the same folder. Grouped (stored
+    ``True`` only): the parent job's folder shared by all selected tracks;
+    otherwise the child's own folder, ``Untitled`` like the child filename.
+    """
+    if parent.plex_music_grouped is True:
+        return plex_music_folder_name("job", parent.id, parent.title)
+    return plex_music_folder_name("item", child.id, child.title or "Untitled")
 
 
 def library_copy_failed_message(source_order: int) -> str:
@@ -411,6 +428,10 @@ class _ChildExecution:
                     if parent.library_copy_requested is True
                     and parent.destination in PLEX_DESTINATION_MEDIA_KINDS else {}
                 )
+                folder_option: dict[str, Any] = (
+                    {"plex_folder": _plex_music_folder(parent, child)}
+                    if parent.destination == _PLEX_MUSIC_DESTINATION else {}
+                )
                 # Storage owns the shielded thread drain. Signal cancellation
                 # through its predicate, rather than racing task.cancel()
                 # against that drain. Filename order comes only from the
@@ -434,6 +455,7 @@ class _ChildExecution:
                         # Persisted parent destination; no fallback to another root.
                         destination=parent.destination,
                         **copy_option,
+                        **folder_option,
                     )
                     # Same loop step as ``placing = False`` below: the cancel
                     # signal can never observe neither flag. Proof is the

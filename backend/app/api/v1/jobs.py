@@ -36,11 +36,18 @@ class CreateJobRequest(BaseModel):
     # Request-only opt-in for the extra App Library copy (PRODUCT_SPEC §11);
     # meaningful only with a Plex primary destination.
     library_copy: bool = Field(default=False, strict=True)
+    # Request-only opt-in `Save selected tracks to one album folder`
+    # (PRODUCT_SPEC §11); meaningful only for a Plex Music audio collection.
+    group_album_folder: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def validate_choice(self) -> "CreateJobRequest":
         if self.library_copy and self.destination == APP_LIBRARY_DESTINATION:
             raise ValueError("The extra App Library copy requires a Plex destination")
+        if self.group_album_folder and (
+            self.destination == APP_LIBRARY_DESTINATION or self.variant_id is not None
+        ):
+            raise ValueError("The album folder option requires a Plex Music collection")
         if self.variant_id is not None:
             if any(key in self.model_fields_set for key in (
                 "item_ids", "collection_mode", "collection_profile"
@@ -105,6 +112,7 @@ async def create_job(
             collection_profile=request.collection_profile,
             output_profile=request.output_profile,
             library_copy=request.library_copy,
+            group_album_folder=request.group_album_folder,
         )
     except JobError as exc:
         return _error_response(exc)

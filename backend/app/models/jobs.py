@@ -80,9 +80,10 @@ class DownloadJob(Base):
     )
     # Durable Plex Music grouped-collection choice (ARCHITECTURE §31
     # M7-PlexLayout; migration 0010). Same durability pattern as
-    # ``library_copy_requested``: written only at job creation (currently
-    # always False; no request field yet), never reset by Retry, recovery,
-    # settlement or Clear History, not read by any runner yet and never
+    # ``library_copy_requested``: written only at job creation from the
+    # request's ``group_album_folder`` (Plex Music audio collections only),
+    # never reset by Retry, recovery, settlement or Clear History, read by the
+    # collection child runner to pick the shared parent folder and never
     # exposed in a DTO.
     plex_music_grouped: Mapped[bool] = mapped_column(
         nullable=False, default=False, server_default=text("0")

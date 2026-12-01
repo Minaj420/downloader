@@ -34,6 +34,7 @@ from app.services.storage_service import (
     LibraryCopyPlaced,
     StorageService,
 )
+from app.utils.filenames import plex_music_folder_name
 from tests.conftest import FakeAnalyzer, build_application
 from tests.fake_binaries import (
     fake_ffmpeg_fail,
@@ -1633,6 +1634,11 @@ def _plex_overrides(tmp_path: Path, *, create: bool = True) -> dict[str, Any]:
     return {"plex_music_dir": music, "plex_video_dir": video}
 
 
+def _job_folder(job_id: str, title: str = "Test Video") -> str:
+    """Plex Music single-job folder (ARCHITECTURE §31 N2)."""
+    return plex_music_folder_name("job", job_id, title)
+
+
 def _media_file_rows(settings: Settings) -> list[tuple]:
     with sqlite3.connect(settings.state_dir / "downloader.db") as connection:
         return connection.execute(
@@ -1653,7 +1659,7 @@ def _post_job(
 class TestPlexDestination:
     """M7-PlexDownload single jobs (PRODUCT_SPEC §11): direct Plex targets."""
 
-    def test_audio_downloads_flat_into_plex_music_with_catalog(
+    def test_audio_downloads_into_own_plex_music_job_folder_with_catalog(
         self, app_factory: Any, settings: Settings, tmp_path: Path
     ) -> None:
         binaries = app_factory.binaries
@@ -1667,26 +1673,86 @@ class TestPlexDestination:
             assert response.status_code == 200, response.json()
             job = response.json()
             assert job["destination"] == "plex_music"
+            folder = _job_folder(job["id"])
+            nested = f"{folder}/Test Video.mp4"
 
             final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
             assert final["status"] == "completed", final
             assert final["destination"] == "plex_music"
-            assert final["final_path"] == "Test Video.mp4"
+            assert final["final_path"] == nested
             library = client.get("/api/v1/library").json()
 
+        # M7-PlexLayout (§11): the single job gets its own folder.
         music = extra["plex_music_dir"]
-        assert sorted(os.listdir(music)) == ["Test Video.mp4"]
-        assert (music / "Test Video.mp4").read_text() == "fake media"
+        assert sorted(os.listdir(music)) == [folder]
+        assert os.listdir(music / folder) == ["Test Video.mp4"]
+        assert (music / nested).read_text() == "fake media"
         assert os.listdir(extra["plex_video_dir"]) == []
         assert not list((settings.library_dir / "audio").iterdir())
-        assert _media_file_rows(settings) == [("plex_music", "Test Video.mp4")]
+        assert _media_file_rows(settings) == [("plex_music", nested)]
         assert "Saved to Plex Music" in _activity_messages(settings, job["id"])
         assert "Saved to App Library" not in _activity_messages(settings, job["id"])
         [item] = library["items"]
         assert [(copy["storage_type"], copy["path"]) for copy in item["media_files"]] == [
-            ("plex_music", "Test Video.mp4"),
+            ("plex_music", nested),
         ]
         assert not (settings.staging_dir / job["id"]).exists()
+
+    def test_same_title_single_jobs_get_separate_folders(
+        self, app_factory: Any, settings: Settings, tmp_path: Path
+    ) -> None:
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            extra=extra,
+        ) as client:
+            analysis = create_analysis(client)
+            ids = []
+            for _ in range(2):
+                job = _post_job(client, analysis, AUDIO_VARIANT, "plex_music").json()
+                final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+                assert final["status"] == "completed", final
+                ids.append(job["id"])
+
+        music = extra["plex_music_dir"]
+        folders = [_job_folder(job_id) for job_id in ids]
+        assert sorted(os.listdir(music)) == sorted(folders)
+        # No shared folder, so neither file is a numbered copy of the other.
+        for folder in folders:
+            assert os.listdir(music / folder) == ["Test Video.mp4"]
+        assert sorted(_media_file_rows(settings)) == sorted(
+            ("plex_music", f"{folder}/Test Video.mp4") for folder in folders
+        )
+
+    def test_delete_file_removes_only_the_nested_file(
+        self, app_factory: Any, settings: Settings, tmp_path: Path
+    ) -> None:
+        binaries = app_factory.binaries
+        extra = _plex_overrides(tmp_path)
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing"),
+            extra=extra,
+        ) as client:
+            analysis = create_analysis(client)
+            job = _post_job(client, analysis, AUDIO_VARIANT, "plex_music").json()
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+            assert final["status"] == "completed", final
+            folder = _job_folder(job["id"])
+            sibling = extra["plex_music_dir"] / folder / "cover.jpg"
+            sibling.write_text("user file")
+            [item] = client.get("/api/v1/library").json()["items"]
+            [media] = item["media_files"]
+            response = client.delete(
+                f"/api/v1/library/{item['id']}/media-files/{media['id']}"
+            )
+            assert response.status_code == 204, response.text
+
+        music = extra["plex_music_dir"]
+        assert (music / folder).is_dir()
+        assert os.listdir(music / folder) == ["cover.jpg"]
+        assert sibling.read_text() == "user file"
+        assert _media_file_rows(settings) == []
 
     def test_video_downloads_flat_into_plex_videos(
         self, app_factory: Any, settings: Settings, tmp_path: Path
@@ -1824,15 +1890,20 @@ class TestPlexDestination:
 
         assert final["status"] == "completed", final
         assert final["destination"] == "plex_music"
-        assert sorted(os.listdir(extra["plex_music_dir"])) == ["Test Video.mp4"]
-        assert _media_file_rows(settings) == [("plex_music", "Test Video.mp4")]
+        # Retry recomputes the same job folder from the persisted ID and title.
+        folder = _job_folder(job["id"])
+        assert sorted(os.listdir(extra["plex_music_dir"])) == [folder]
+        assert os.listdir(extra["plex_music_dir"] / folder) == ["Test Video.mp4"]
+        assert _media_file_rows(settings) == [("plex_music", f"{folder}/Test Video.mp4")]
 
 
 _COPY_WARNING = (
     "The extra App Library copy could not be saved — the Plex file was kept."
 )
 _COPY_JOB_ID = "c" * 32
-_PLEX_NAME = "Test Video.mp4"
+# M7-PlexLayout: the single Plex Music job publishes into its own folder.
+_PLEX_FOLDER = plex_music_folder_name("job", _COPY_JOB_ID, "Test Video")
+_PLEX_NAME = f"{_PLEX_FOLDER}/Test Video.mp4"
 _COPY_PATH = "audio/Test Video.mp4"
 
 
@@ -1942,7 +2013,9 @@ class TestSingleLibraryCopy:
         [call] = calls
         assert "library_copy" not in call
         assert call["destination"] == "plex_music"
-        assert sorted(os.listdir(extra["plex_music_dir"])) == [_PLEX_NAME]
+        assert call["plex_folder"] == _PLEX_FOLDER
+        assert sorted(os.listdir(extra["plex_music_dir"])) == [_PLEX_FOLDER]
+        assert os.listdir(extra["plex_music_dir"] / _PLEX_FOLDER) == ["Test Video.mp4"]
         assert not list((settings.library_dir / "audio").iterdir())
         assert _media_file_rows(settings) == [("plex_music", _PLEX_NAME)]
         assert len(library["items"]) == 1
@@ -2259,7 +2332,9 @@ class TestSingleLibraryCopy:
         assert final["status"] == "cancelled", final
         assert final["error"]["code"] == "cancelled"
         assert copy_calls == []
-        assert os.listdir(extra["plex_music_dir"]) == []
+        # Accepted residual (ARCHITECTURE §31): only the empty job folder remains.
+        assert os.listdir(extra["plex_music_dir"]) == [_PLEX_FOLDER]
+        assert os.listdir(extra["plex_music_dir"] / _PLEX_FOLDER) == []
         assert not list((settings.library_dir / "audio").iterdir())
         assert _catalog_rows(settings) == ([], [])
         assert library["items"] == []
@@ -2507,8 +2582,17 @@ class TestLibraryCopyRequest:
         assert set(listed[0]) == set(job)
         assert _copy_flags(settings) == [(1, 0)]
         assert _grouped_flags(settings) == [0]
-        name = final["final_path"]
-        assert sorted(os.listdir(extra[plex_key])) == [name]
+        name = final["final_path"].rsplit("/", 1)[-1]
+        if destination == "plex_music":
+            # Plex Music job folder; the extra App Library copy stays flat.
+            folder = _job_folder(job["id"])
+            assert final["final_path"] == f"{folder}/{name}"
+            assert sorted(os.listdir(extra[plex_key])) == [folder]
+            assert os.listdir(extra[plex_key] / folder) == [name]
+        else:
+            # Plex Videos stays flat (§11).
+            assert final["final_path"] == name
+            assert sorted(os.listdir(extra[plex_key])) == [name]
         copies = list((settings.library_dir / kind_dir).iterdir())
         assert [path.name for path in copies] == [name]
         assert copies[0].read_text() == "fake media"
@@ -2517,6 +2601,102 @@ class TestLibraryCopyRequest:
             destination, "app_library",
         ]
         assert _COPY_WARNING not in _activity_messages(settings, job["id"])
+
+
+class TestGroupAlbumFolderSingleRequest:
+    """M7-PlexLayout-S3: ``group_album_folder`` is refused for single jobs (§11)."""
+
+    @pytest.mark.parametrize(
+        ("variant_id", "destination"),
+        [(AUDIO_VARIANT, "plex_music"), (AUDIO_VARIANT, "app_library"),
+         (MUXED_VARIANT, "plex_video"), (MUXED_VARIANT, None)],
+    )
+    def test_true_on_single_job_is_rejected(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        variant_id: str, destination: str | None,
+    ) -> None:
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=_plex_overrides(tmp_path),
+        ) as client:
+            analysis = create_analysis(client)
+            body: dict[str, Any] = {
+                "analysis_id": analysis["analysis_id"], "variant_id": variant_id,
+                "group_album_folder": True,
+            }
+            if destination is not None:
+                body["destination"] = destination
+            response = client.post("/api/v1/jobs", json=body)
+
+        assert response.status_code == 422
+        assert response.json()["error"] == _INVALID_REQUEST
+        assert _row_count(settings, "download_jobs") == 0
+        assert _row_count(settings, "activity_events") == 0
+
+    @pytest.mark.parametrize("value", ["true", 1, None])
+    def test_non_bool_values_are_rejected(
+        self, app_factory: Any, settings: Settings, tmp_path: Path, value: Any,
+    ) -> None:
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=_plex_overrides(tmp_path),
+        ) as client:
+            analysis = create_analysis(client)
+            response = client.post("/api/v1/jobs", json={
+                "analysis_id": analysis["analysis_id"], "variant_id": AUDIO_VARIANT,
+                "destination": "plex_music", "group_album_folder": value,
+            })
+
+        assert response.status_code == 422
+        assert response.json()["error"] == _INVALID_REQUEST
+        assert _row_count(settings, "download_jobs") == 0
+
+    def test_false_keeps_single_plex_music_job_ungrouped(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+    ) -> None:
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=_plex_overrides(tmp_path),
+        ) as client:
+            analysis = create_analysis(client)
+            response = client.post("/api/v1/jobs", json={
+                "analysis_id": analysis["analysis_id"], "variant_id": AUDIO_VARIANT,
+                "destination": "plex_music", "group_album_folder": False,
+            })
+
+        assert response.status_code == 200, response.json()
+        assert not any("group" in key for key in response.json())
+        assert _grouped_flags(settings) == [0]
+
+    @pytest.mark.parametrize(
+        ("variant_id", "destination"),
+        [(AUDIO_VARIANT, "plex_music"), (MUXED_VARIANT, "plex_video"),
+         (MUXED_VARIANT, "app_library")],
+    )
+    def test_service_rejects_true_for_single_direct_callers(
+        self, app_factory: Any, settings: Settings, tmp_path: Path,
+        variant_id: str, destination: str,
+    ) -> None:
+        from app.domain.actors import Actor
+        from app.domain.jobs import JobError, JobErrorCode
+
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(app_factory.binaries), extra=_plex_overrides(tmp_path),
+        ) as client:
+            analysis = create_analysis(client)
+            service = client.app.state.job_service  # type: ignore[attr-defined]
+
+            async def create() -> None:
+                await service.create_job(
+                    Actor(id="local"), analysis_id=analysis["analysis_id"],
+                    variant_id=variant_id, destination=destination,
+                    group_album_folder=True,
+                )
+
+            assert client.portal is not None
+            with pytest.raises(JobError) as caught:
+                client.portal.call(create)
+
+        assert caught.value.code == JobErrorCode.INVALID_DESTINATION
+        assert caught.value.http_status == 422
+        assert _row_count(settings, "download_jobs") == 0
 
 
 class TestJobErrorRetryabilityTaxonomy:

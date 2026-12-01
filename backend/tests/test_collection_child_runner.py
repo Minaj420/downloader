@@ -41,6 +41,8 @@ from app.services.storage_service import (
     StorageService,
 )
 from app.services.text_tags import TextTags
+from app.utils.filenames import plex_music_folder_name
+from tests.plex_folder_ids import map_legacy_plex_folder_ids, stable_hex_id
 from tests.test_collection_repository import child, factory, parent
 from tests.test_prepared_media import source
 from tests.test_staged_tag_copy import tiny_flac
@@ -49,6 +51,12 @@ from tests.test_staged_tag_copy import tiny_flac
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def legacy_plex_folder_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Readable fixture IDs ("parent", "child-2"); see tests/plex_folder_ids.py.
+    map_legacy_plex_folder_ids(monkeypatch)
 
 
 class Adapters(YtDlpAnalyzer, YtDlpDownloader, FFmpegProcessor):
@@ -1574,7 +1582,7 @@ async def _seed_destination(h: Harness, mode: str, destination: str) -> None:
 @pytest.mark.parametrize("mode,destination", [
     ("audio", "plex_music"), ("video", "plex_video"),
 ])
-async def test_child_publishes_flat_into_parent_plex_destination(
+async def test_child_publishes_into_parent_plex_destination(
     tmp_path: Path, mode: str, destination: str,
 ) -> None:
     h, music, video = _plex_harness(tmp_path)
@@ -1586,9 +1594,15 @@ async def test_child_publishes_flat_into_parent_plex_destination(
         [copy] = facts[6]
         assert copy.storage_type == destination
         root, other = (music, video) if destination == "plex_music" else (video, music)
-        # Flat under the Plex root: the catalog path is the bare file name.
-        assert sorted(os.listdir(root)) == [copy.path]
-        assert "/" not in copy.path
+        if destination == "plex_music":
+            # M7-PlexLayout: the default child gets its own item folder.
+            folder = plex_music_folder_name("item", stable_hex_id("child-2"), "Track")
+            assert sorted(os.listdir(root)) == [folder]
+            assert copy.path == f"{folder}/{os.listdir(root / folder)[0]}"
+        else:
+            # Plex Videos stays flat: the catalog path is the bare file name.
+            assert sorted(os.listdir(root)) == [copy.path]
+            assert "/" not in copy.path
         assert (copy.path == "02 - Track.mp4") is (mode == "video")
         assert os.listdir(other) == []
         assert not list((tmp_path / "library" / ("audio" if mode == "audio" else "video"))
@@ -1757,11 +1771,14 @@ async def test_opt_in_plex_child_publishes_extra_copy_as_one_logical_item(
         facts = await h.facts()
         assert facts[0] == "completed" and facts[5] is not None
         copies = sorted((c.storage_type, c.library_item_id) for c in facts[6])
+        # Plex Music children always get a folder; App Library keeps the old shape.
+        assert ("plex_folder" in calls[0]) is (destination == "plex_music")
         if expected:
             assert calls[0]["library_copy"] is True
             assert copies == [("app_library", "child-2"), ("plex_music", "child-2")]
-            [plex], [library] = sorted(os.listdir(music)), library_audio(h)
-            assert (music / plex).stat().st_ino != (
+            [folder], [library] = sorted(os.listdir(music)), library_audio(h)
+            [plex] = os.listdir(music / folder)
+            assert (music / folder / plex).stat().st_ino != (
                 h.storage.library_root / "audio" / library).stat().st_ino
         else:
             assert copies == [(destination, "child-2")]

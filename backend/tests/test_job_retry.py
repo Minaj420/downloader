@@ -29,6 +29,7 @@ from tests.test_jobs import (
     _activity_messages,
     _copy_flags,
     _expire_analysis,
+    _job_folder,
     _plex_overrides,
     create_analysis,
     create_job,
@@ -124,8 +125,12 @@ def test_failed_plex_retry_keeps_library_copy_opt_in_and_writes_copy(
     assert final["status"] == "completed", final
     assert final["destination"] == "plex_music"
     assert _copy_flags(settings) == [(1, 0)]
-    assert sorted(os.listdir(extra["plex_music_dir"])) == [final["final_path"]]
-    assert (settings.library_dir / "audio" / final["final_path"]).read_text() == "fake media"
+    folder = _job_folder(job["id"])
+    name = "Test Video.mp4"
+    assert final["final_path"] == f"{folder}/{name}"
+    assert sorted(os.listdir(extra["plex_music_dir"])) == [folder]
+    assert os.listdir(extra["plex_music_dir"] / folder) == [name]
+    assert (settings.library_dir / "audio" / name).read_text() == "fake media"
     assert _COPY_WARNING not in _activity_messages(settings, job["id"])
 
 
@@ -180,9 +185,12 @@ def test_restart_recovered_plex_retry_keeps_library_copy_opt_in_and_writes_copy(
     assert final["status"] == "completed", final
     assert final["destination"] == "plex_music"
     assert _copy_flags(settings) == [(1, 0)]
-    name = final["final_path"]
-    assert sorted(os.listdir(extra["plex_music_dir"])) == [name]
-    plex_file = extra["plex_music_dir"] / name
+    # Same job folder recomputed after restart recovery; the copy stays flat.
+    folder = _job_folder(job["id"])
+    name = "Test Video.mp4"
+    assert final["final_path"] == f"{folder}/{name}"
+    assert sorted(os.listdir(extra["plex_music_dir"])) == [folder]
+    plex_file = extra["plex_music_dir"] / folder / name
     copy_file = settings.library_dir / "audio" / name
     assert copy_file.read_text() == plex_file.read_text() == "fake media"
     assert os.stat(plex_file).st_ino != os.stat(copy_file).st_ino
@@ -192,6 +200,49 @@ def test_restart_recovered_plex_retry_keeps_library_copy_opt_in_and_writes_copy(
         "plex_music", "app_library",
     ]
     assert _COPY_WARNING not in _activity_messages(settings, job["id"])
+
+
+def test_restart_retry_reuses_plex_music_folder_without_clobber(
+    app_factory: Any, settings: Any, tmp_path: Path
+) -> None:
+    """Post-publish/pre-catalog crash residual (ARCHITECTURE §31): Retry after
+    restart reuses the same job folder and publishes a numbered extra copy."""
+    binaries = app_factory.binaries
+    extra = _plex_overrides(tmp_path)
+    missing_ffmpeg = str(binaries / "ffmpeg-missing")
+    failing = fake_ytdlp_fail(binaries, "Network error: connection reset")
+    with app_factory(yt_dlp=failing, ffmpeg=missing_ffmpeg, extra=extra) as client:
+        analysis = create_analysis(client)
+        job = client.post("/api/v1/jobs", json={
+            "analysis_id": analysis["analysis_id"], "variant_id": AUDIO_VARIANT,
+            "destination": "plex_music",
+        }).json()
+        wait_for_job(client, job["id"], statuses={"failed"})
+        assert client.portal is not None
+        client.portal.call(client.app.state.queue_manager.wait_for_attempt, job["id"])
+    folder = _job_folder(job["id"])
+    # The earlier attempt's file was published before the crash, uncatalogued.
+    earlier = extra["plex_music_dir"] / folder / "Test Video.mp4"
+    earlier.parent.mkdir()
+    earlier.write_text("earlier attempt")
+    folder_before = os.stat(earlier.parent)
+    mutate(settings, job["id"], "status = 'downloading', progress_percent = 40")
+    with app_factory(yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=missing_ffmpeg, extra=extra) as client:
+        assert client.get(f"/api/v1/jobs/{job['id']}").json()["error"]["code"] == (
+            "interrupted_by_restart"
+        )
+        assert client.post(f"/api/v1/jobs/{job['id']}/retry").status_code == 200
+        final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+
+    assert final["status"] == "completed", final
+    assert final["final_path"] == f"{folder}/Test Video (2).mp4"
+    assert sorted(os.listdir(extra["plex_music_dir"])) == [folder]
+    folder_after = os.stat(earlier.parent)
+    assert (folder_after.st_dev, folder_after.st_ino) == (
+        folder_before.st_dev, folder_before.st_ino
+    )
+    assert earlier.read_text() == "earlier attempt"
+    assert (earlier.parent / "Test Video (2).mp4").read_text() == "fake media"
 
 
 @pytest.mark.parametrize("foreign", [False, True])

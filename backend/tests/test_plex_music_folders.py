@@ -1,7 +1,8 @@
-"""M7-PlexLayout S1: Plex Music job folder naming and dormant storage support.
+"""M7-PlexLayout S1: Plex Music job folder naming and storage support.
 
-ARCHITECTURE §31 "M7-PlexLayout" / "Folder name format (N2)". No runner
-passes ``plex_folder`` yet; these tests exercise the storage boundary only.
+ARCHITECTURE §31 "M7-PlexLayout" / "Folder name format (N2)". These tests
+exercise the storage boundary only; runner wiring is covered by
+``test_plex_music_layout.py`` and the single-job Plex tests in ``test_jobs.py``.
 """
 
 import asyncio

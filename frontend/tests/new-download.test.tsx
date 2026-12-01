@@ -1403,6 +1403,24 @@ describe("NewDownloadPage", () => {
       expect(postedBody(fetchMock)).not.toHaveProperty("library_copy");
     });
 
+    it("never offers or posts the album folder option for a single Plex Music track", async () => {
+      const fetchMock = plexHandler();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      await user.click(radio("Plex Music"));
+      expect(
+        within(saveTo()).queryByRole("checkbox", {
+          name: "Save selected tracks to one album folder",
+        }),
+      ).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      expect(await screen.findByText("Queued")).toBeInTheDocument();
+      expect(postedBody(fetchMock).destination).toBe("plex_music");
+      expect(postedBody(fetchMock)).not.toHaveProperty("group_album_folder");
+    });
+
     it("clears the opt-in on App Library, re-selecting Plex, kind change and new analysis", async () => {
       plexHandler();
       const { user } = await renderNewDownload();

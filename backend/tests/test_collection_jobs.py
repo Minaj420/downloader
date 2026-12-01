@@ -428,6 +428,78 @@ def test_collection_library_copy_activates_gated_cancel_and_survives_retry(
     assert _grouped_flags(settings) == [0]
 
 
+# --- M7-PlexLayout-S3: `group_album_folder` request option (§11) ------------------
+
+
+@pytest.mark.parametrize("body,code", [
+    ({"group_album_folder": True}, "invalid_request"),
+    ({"group_album_folder": True, "destination": "app_library"}, "invalid_request"),
+    ({"group_album_folder": "true", "destination": "plex_music"}, "invalid_request"),
+    ({"group_album_folder": 1, "destination": "plex_music"}, "invalid_request"),
+    ({"group_album_folder": None, "destination": "plex_music"}, "invalid_request"),
+    ({"group_album_folder": True, "destination": "plex_video"}, "invalid_destination"),
+    ({"group_album_folder": True, "destination": "plex_video", "collection_mode": "video"},
+     "invalid_destination"),
+    ({"group_album_folder": True, "destination": "plex_music", "collection_mode": "video"},
+     "invalid_destination"),
+    ({"group_album_folder": True, "destination": "device"}, "invalid_destination"),
+])
+def test_collection_group_album_folder_rejections(
+    client: TestClient, analyzer: FakeAnalyzer, settings: Settings,
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, Any], code: str,
+) -> None:
+    storage = cast(FastAPI, client.app).state.job_service._storage
+    monkeypatch.setattr(storage, "destination_selectable", lambda target: True)
+    request = request_for(analyze(client, analyzer))
+    request.update(body)
+    response = client.post("/api/v1/jobs", json=request)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == code
+    assert _row_count(settings) == 0
+
+
+def test_collection_group_album_folder_keeps_unavailable_plex_error(
+    client: TestClient, analyzer: FakeAnalyzer, settings: Settings,
+) -> None:
+    request = request_for(analyze(client, analyzer))
+    request.update(destination="plex_music", group_album_folder=True)
+    response = client.post("/api/v1/jobs", json=request)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "destination_unavailable"
+    assert _row_count(settings) == 0
+
+
+@pytest.mark.parametrize("body,stored", [
+    ({}, 0), ({"group_album_folder": False}, 0), ({"group_album_folder": True}, 1),
+    ({"group_album_folder": True, "library_copy": True}, 1),
+])
+def test_collection_group_album_folder_persists_once_and_survives_cancel_retry(
+    client: TestClient, analyzer: FakeAnalyzer, settings: Settings,
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, Any], stored: int,
+) -> None:
+    monkeypatch.setattr(
+        cast(FastAPI, client.app).state.job_service._storage,
+        "destination_selectable", lambda target: True)
+    request = request_for(analyze(client, analyzer))
+    request.update(destination="plex_music", **body)
+    response = client.post("/api/v1/jobs", json=request)
+    assert response.status_code == 200, response.json()
+    job = response.json()
+    # Request-only option, like ``library_copy``: never exposed in the DTO.
+    assert not any("group" in key or "album" in key for key in job)
+    assert client.get(f"/api/v1/jobs/{job['id']}").json() == job
+    assert _grouped_flags(settings) == [stored]
+    assert _copy_flags(settings) == [(int("library_copy" in body), 0)]
+
+    cancelled = client.post(f"/api/v1/jobs/{job['id']}/cancel")
+    assert cancelled.status_code == 200, cancelled.json()
+    assert _grouped_flags(settings) == [stored]
+    retried = client.post(f"/api/v1/jobs/{job['id']}/retry")
+    assert retried.status_code == 200, retried.json()
+    assert set(retried.json()) == set(job)
+    assert _grouped_flags(settings) == [stored]
+
+
 @pytest.mark.parametrize("extra", [
     {"variant_id": "audio-best"}, {"source_url": "https://evil.example"},
     {"format_id": "137"}, {"raw_args": ["--exec", "evil"]}, {"item_profiles": []},

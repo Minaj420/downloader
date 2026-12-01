@@ -18,6 +18,7 @@ from app.services import collection_child_runner as child_runner
 from app.services import job_service as service_module
 from app.services import queue_manager as queue_module
 from app.services.collection_parent_runner import run_collection_parent
+from tests.plex_folder_ids import map_legacy_plex_folder_ids
 from tests.test_collection_cancel import checkpoint, runtime
 from tests.test_collection_child_runner import Harness, _plex_harness, signal_probe
 from tests.test_collection_parent_runner import seed as seed_parent
@@ -30,6 +31,12 @@ from tests.test_collection_retry import seed as seed_retry
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def legacy_plex_folder_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Readable fixture IDs ("parent", "child-2"); see tests/plex_folder_ids.py.
+    map_legacy_plex_folder_ids(monkeypatch)
 
 
 @pytest.mark.anyio

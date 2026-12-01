@@ -637,6 +637,87 @@ describe("CollectionSelection", () => {
       expect(body).not.toHaveProperty("library_copy");
     });
 
+    const ALBUM = "Save selected tracks to one album folder";
+    const albumBox = () => within(saveTo()).getByRole("checkbox", { name: ALBUM });
+    const albumQuery = () => within(saveTo()).queryByRole("checkbox", { name: ALBUM });
+
+    it("offers the album folder checkbox only for Plex Music audio collections and posts it", async () => {
+      const fetchMock = collectionFlowHandler({ settings: plexSettings() });
+      const { user } = await renderNewDownload();
+      await analyzeCollection(user);
+      expect(albumQuery()).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      // App Library destination: not offered.
+      expect(albumQuery()).not.toBeInTheDocument();
+      await user.click(radio("Plex Music"));
+      expect(albumBox()).not.toBeChecked();
+      await user.click(albumBox());
+      expect(albumBox()).toBeChecked();
+      // Independent of the library copy opt-in, both kept together.
+      await user.click(copyBox());
+      expect(albumBox()).toBeChecked();
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+
+      const body = createBody(createRequests(fetchMock)[0]);
+      expect(body.destination).toBe("plex_music");
+      expect(body.group_album_folder).toBe(true);
+      expect(body.library_copy).toBe(true);
+    });
+
+    it("omits group_album_folder by default", async () => {
+      const fetchMock = collectionFlowHandler({ settings: plexSettings() });
+      const { user } = await renderNewDownload();
+      await analyzeCollection(user);
+
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      await user.click(radio("Plex Music"));
+      expect(albumBox()).not.toBeChecked();
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+
+      const body = createBody(createRequests(fetchMock)[0]);
+      expect(body.destination).toBe("plex_music");
+      expect(body).not.toHaveProperty("group_album_folder");
+    });
+
+    it("hides and resets the album folder opt-in when the conditions stop holding", async () => {
+      const fetchMock = collectionFlowHandler({ settings: plexSettings() });
+      const { user } = await renderNewDownload();
+      await analyzeCollection(user);
+
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      await user.click(radio("Plex Music"));
+      await user.click(albumBox());
+      // Back to App Library: hidden; choosing Plex Music again starts unchecked.
+      await user.click(radio("App Library"));
+      expect(albumQuery()).not.toBeInTheDocument();
+      await user.click(radio("Plex Music"));
+      expect(albumBox()).not.toBeChecked();
+
+      await user.click(albumBox());
+      // A mode change (video) hides it; Plex Videos never offers it.
+      await user.click(screen.getByRole("radio", { name: "Video" }));
+      expect(albumQuery()).not.toBeInTheDocument();
+      await user.click(radio("Plex Videos"));
+      expect(albumQuery()).not.toBeInTheDocument();
+      // Back to audio + Plex Music: the old opt-in never comes back.
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
+      await user.click(radio("Plex Music"));
+      expect(albumBox()).not.toBeChecked();
+
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+      const body = createBody(createRequests(fetchMock)[0]);
+      expect(body.destination).toBe("plex_music");
+      expect(body).not.toHaveProperty("group_album_folder");
+    });
+
     it("keeps Plex unavailable when the backend does not report it selectable", async () => {
       collectionFlowHandler({ settings: plexSettings(false) });
       const { user } = await renderNewDownload();
