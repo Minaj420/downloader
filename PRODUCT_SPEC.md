@@ -464,6 +464,7 @@ The final processed media is placed into the mounted Plex Music library.
 
 - By default, each new Plex Music audio download goes into its own subfolder. This applies to single tracks and to tracks of collections.
 - Plex Music collections only: an explicit, default-off user option `Save selected tracks to one album folder` makes the selected tracks of that single job be written to the same folder. The user does not need to select the whole album. For a mixed list, if the user turns the option on, all selected tracks are written together and Plex may show them as one album.
+- A Plex Music folder name combines a readable title and a stable identifier (user decision: readable title plus fixed identity). The title is for readability only; the folder is not inferred as an album from it, and no automatic album recognition or grouping is done.
 - Separate jobs do not automatically share an existing folder. There is no automatic album recognition or grouping.
 - Plex's scanner is not guaranteed to treat every folder as a separate album.
 - Existing files are not moved or reprocessed, tags are not changed by this rule, and no Plex scan is triggered.
