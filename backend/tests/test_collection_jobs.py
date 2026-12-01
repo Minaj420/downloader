@@ -337,6 +337,13 @@ def _copy_flags(settings: Settings) -> list[tuple[int, int]]:
         ).fetchall()
 
 
+def _grouped_flags(settings: Settings) -> list[int]:
+    with sqlite3.connect(settings.state_dir / "downloader.db") as connection:
+        return [row[0] for row in connection.execute(
+            "SELECT plex_music_grouped FROM download_jobs ORDER BY id"
+        ).fetchall()]
+
+
 @pytest.mark.parametrize("body,code", [
     ({"library_copy": True}, "invalid_request"),
     ({"library_copy": True, "destination": "app_library"}, "invalid_request"),
@@ -399,9 +406,12 @@ def test_collection_library_copy_activates_gated_cancel_and_survives_retry(
     assert response.status_code == 200, response.json()
     job = response.json()
     assert "library_copy" not in job and "library_copy_requested" not in job
+    # M7-PlexLayout grouped flag: persisted False, never exposed.
+    assert not any("grouped" in key for key in job)
     assert client.get(f"/api/v1/jobs/{job['id']}").json() == job
     assert client.get("/api/v1/jobs").json()["jobs"] == [job]
     assert _copy_flags(settings) == [(stored, 0)]
+    assert _grouped_flags(settings) == [0]
 
     cancelled = client.post(f"/api/v1/jobs/{job['id']}/cancel")
     assert cancelled.status_code == 200, cancelled.json()
@@ -415,6 +425,7 @@ def test_collection_library_copy_activates_gated_cancel_and_survives_retry(
     assert retried.json()["destination"] == destination
     assert set(retried.json()) == set(job)
     assert _copy_flags(settings) == [(stored, 0)]
+    assert _grouped_flags(settings) == [0]
 
 
 @pytest.mark.parametrize("extra", [

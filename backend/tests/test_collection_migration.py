@@ -76,6 +76,7 @@ def test_upgrade_0004_preserves_every_legacy_single_field(tmp_path: Path) -> Non
             assert job.final_path == old["final_path"] and job.job_type == "single"
             assert job.output_profile is None
             assert job.library_copy_requested is False
+            assert job.plex_music_grouped is False
     with engine.connect() as connection:
         after = [dict(row) for row in connection.execute(
             text("SELECT * FROM download_jobs ORDER BY id")
@@ -357,23 +358,16 @@ def test_0009_adds_library_copy_requested_preserving_rows_and_downgrades(
         assert connection.scalar(text(
             "SELECT library_copy_requested FROM download_jobs WHERE id = 'raw'"
         )) == 0
+    # Column-scoped ORM reads/writes: the full current ORM row includes later
+    # revisions' columns (0010). The ORM Python default is covered at 0010.
     with Session(engine) as session:
-        assert {job.id: job.library_copy_requested for job in session.query(DownloadJob)} == {
+        rows = session.query(DownloadJob.id, DownloadJob.library_copy_requested)
+        assert {job_id: flag for job_id, flag in rows} == {
             "parent": False, "single": False, "raw": False,
         }
-        template = session.get(DownloadJob, "raw")
-        assert template is not None
-        # ORM creation without the field gets the Python default False.
-        session.add(DownloadJob(
-            id="orm", owner_id="owner", analysis_id="analysis", source_url="url",
-            title="orm", variant_id="native", destination="app_library",
-            conflict_policy="keep_both", keep_app_copy=False, status="queued",
-            progress_percent=0.0, created_at=template.created_at,
-            updated_at=template.updated_at,
+        session.execute(update(DownloadJob).where(DownloadJob.id == "parent").values(
+            library_copy_requested=True,
         ))
-        parent = session.get(DownloadJob, "parent")
-        assert parent is not None
-        parent.library_copy_requested = True
         session.commit()
     engine.dispose()
     # Fresh engine/ORM read: True persists; a Retry-like in-place reset of other
@@ -386,8 +380,9 @@ def test_0009_adds_library_copy_requested_preserving_rows_and_downgrades(
         ))
         session.commit()
     with Session(engine) as session:
-        assert {job.id: job.library_copy_requested for job in session.query(DownloadJob)} == {
-            "parent": True, "single": False, "raw": False, "orm": False,
+        rows = session.query(DownloadJob.id, DownloadJob.library_copy_requested)
+        assert {job_id: flag for job_id, flag in rows} == {
+            "parent": True, "single": False, "raw": False,
         }
     with engine.connect() as connection:
         expected = _snapshot(connection)
@@ -504,9 +499,8 @@ def test_0009_version_stamp_failure_rolls_back_both_directions(tmp_path: Path) -
             for row in after_down[2]["download_jobs"]} == {"parent": 1, "single": 0}
     engine = create_engine(f"sqlite:///{database}")
     with Session(engine) as session:
-        assert {job.id: job.library_copy_requested for job in session.query(DownloadJob)} == {
-            "parent": True, "single": False,
-        }
+        flags = session.query(DownloadJob.id, DownloadJob.library_copy_requested)
+        assert {job_id: flag for job_id, flag in flags} == {"parent": True, "single": False}
     engine.dispose()
     _set_trigger(database, enabled=False)
 
@@ -517,6 +511,108 @@ def test_0009_version_stamp_failure_rolls_back_both_directions(tmp_path: Path) -
     for row in before_down[2]["download_jobs"]:
         row.pop("library_copy_requested")
     assert rows == before_down[2] == before_up[2]
+
+
+def test_0010_adds_plex_music_grouped_preserving_rows_and_downgrades(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "plex-grouped-legacy.sqlite"
+    _seed_0008(database)
+    upgrade(database, "0009")
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        # A stored 0009 opt-in must survive 0010 untouched.
+        connection.execute(text(
+            "UPDATE download_jobs SET library_copy_requested = 1 WHERE id = 'parent'"
+        ))
+    with engine.connect() as connection:
+        before = _snapshot(connection)
+    schema_0009 = _schema(database)
+
+    upgrade(database, "0010")
+    clean = tmp_path / "clean-0010.sqlite"
+    upgrade(clean, "0010")
+    assert _schema(database) == _schema(clean)
+    with engine.connect() as connection:
+        after = _snapshot(connection)
+        for row in after["download_jobs"]:
+            assert row.pop("plex_music_grouped") == 0
+        assert after == before
+        column = next(c for c in inspect(connection).get_columns("download_jobs")
+                      if c["name"] == "plex_music_grouped")
+        assert column["nullable"] is False and column["default"] == "0"
+        assert str(column["type"]) == "BOOLEAN"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0010"
+    # Raw INSERT that omits the column (old writer shape) gets the server default.
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO download_jobs (id, owner_id, analysis_id, source_url, title,
+                variant_id, destination, conflict_policy, keep_app_copy, status,
+                progress_percent, created_at, updated_at)
+            VALUES ('raw', 'owner', 'analysis', 'url', 'raw', 'native', 'app_library',
+                'keep_both', 0, 'queued', 0, '2026-01-03', '2026-01-03')
+        """))
+        assert connection.scalar(text(
+            "SELECT plex_music_grouped FROM download_jobs WHERE id = 'raw'"
+        )) == 0
+    assert _head() == "0010"
+    with Session(engine) as session:
+        assert {job.id: job.plex_music_grouped for job in session.query(DownloadJob)} == {
+            "parent": False, "single": False, "raw": False,
+        }
+        template = session.get(DownloadJob, "raw")
+        assert template is not None
+        # ORM creation without either flag gets the Python default False.
+        session.add(DownloadJob(
+            id="orm", owner_id="owner", analysis_id="analysis", source_url="url",
+            title="orm", variant_id="native", destination="app_library",
+            conflict_policy="keep_both", keep_app_copy=False, status="queued",
+            progress_percent=0.0, created_at=template.created_at,
+            updated_at=template.updated_at,
+        ))
+        parent = session.get(DownloadJob, "parent")
+        assert parent is not None
+        parent.plex_music_grouped = True
+        session.commit()
+    engine.dispose()
+    # Fresh engine/ORM read: True persists; a Retry-like in-place reset of other
+    # columns does not overwrite either flag.
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as session:
+        session.execute(update(DownloadJob).where(DownloadJob.id == "parent").values(
+            status="queued", progress_percent=0.0, completed_items=0, failed_items=0,
+            error_code=None, error_message=None,
+        ))
+        session.commit()
+    with Session(engine) as session:
+        assert {
+            job.id: (job.plex_music_grouped, job.library_copy_requested)
+            for job in session.query(DownloadJob)
+        } == {
+            "parent": (True, True), "single": (False, False),
+            "raw": (False, False), "orm": (False, False),
+        }
+    with engine.connect() as connection:
+        expected = _snapshot(connection)
+    for row in expected["download_jobs"]:
+        row.pop("plex_music_grouped")
+    engine.dispose()
+
+    command.downgrade(_alembic_config(database), "0009")
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.connect() as connection:
+        downgraded = _snapshot(connection)
+        assert downgraded == expected
+        for table in ("job_items", "library_items", "media_files", "activity_events"):
+            assert downgraded[table] == before[table]
+        preexisting = {row["id"] for row in before["download_jobs"]}
+        assert [row for row in downgraded["download_jobs"]
+                if row["id"] in preexisting and row["id"] != "parent"] == [
+            row for row in before["download_jobs"] if row["id"] != "parent"
+        ]
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0009"
+    engine.dispose()
+    assert _schema(database) == schema_0009
 
 
 @pytest.mark.parametrize("table_name", ["download_jobs", "job_items"])

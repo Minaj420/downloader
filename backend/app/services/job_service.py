@@ -262,6 +262,8 @@ class JobService:
             conflict_policy=SKIP_EXISTING_POLICY,
             keep_app_copy=False,
             library_copy_requested=library_copy,
+            # M7-PlexLayout grouped option: no caller can request it yet.
+            plex_music_grouped=False,
             status=JobStatus.QUEUED.value,
             progress_percent=0.0,
             created_at=now,

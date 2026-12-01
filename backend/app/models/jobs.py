@@ -78,6 +78,15 @@ class DownloadJob(Base):
     library_copy_requested: Mapped[bool] = mapped_column(
         nullable=False, default=False, server_default=text("0")
     )
+    # Durable Plex Music grouped-collection choice (ARCHITECTURE §31
+    # M7-PlexLayout; migration 0010). Same durability pattern as
+    # ``library_copy_requested``: written only at job creation (currently
+    # always False; no request field yet), never reset by Retry, recovery,
+    # settlement or Clear History, not read by any runner yet and never
+    # exposed in a DTO.
+    plex_music_grouped: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=text("0")
+    )
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     progress_percent: Mapped[float] = mapped_column(Float, nullable=False)
     downloaded_bytes: Mapped[int | None] = mapped_column(BigInteger)

@@ -167,6 +167,75 @@ async def test_recovery_retains_library_copy_opt_in(tmp_path: Path, marker: bool
         await engine.dispose()
 
 
+async def _grouped_flag(sessions: Any, job_id: str) -> bool:
+    async with sessions() as session:
+        record = await jobs.get_job_any_owner(session, job_id)
+    assert record is not None
+    return record.plex_music_grouped
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("marker", [False, True])
+async def test_recovery_and_retry_keep_plex_music_grouped(tmp_path: Path, marker: bool) -> None:
+    """M7-PlexLayout-S2: True set directly in the DB survives recovery and Retry."""
+    engine, sessions = factory(tmp_path)
+    service, manager, bus = runtime(sessions)
+    try:
+        await seed(sessions, ["downloading", "completed"], marker=marker,
+                   collection_mode="audio", destination="plex_music", keep_app_copy=False)
+        async with sessions() as session:
+            await session.execute(update(DownloadJob).values(plex_music_grouped=True))
+            await session.commit()
+        await manager._recover_interrupted_jobs()
+        async with sessions() as session:
+            [row] = (await snapshot(session))["download_jobs"]
+        assert row["status"] == ("cancelled" if marker else "failed")
+        assert (row["plex_music_grouped"], row["library_copy_requested"]) == (True, False)
+        assert all(not any("grouped" in key for key in e["data"]) for e in bus.events)
+        retried = await service.retry_job(Actor(id="owner"), "parent")
+        assert retried is not None and retried.status == "queued"
+        async with sessions() as session:
+            [row] = (await snapshot(session))["download_jobs"]
+        assert (row["status"], row["plex_music_grouped"]) == ("queued", True)
+        assert all(not any("grouped" in key for key in e["data"]) for e in bus.events)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_single_recovery_and_retry_keep_plex_music_grouped(
+    tmp_path: Path, grouped: bool,
+) -> None:
+    """Single job: restart recovery and Retry are in-place updates; the flag is kept."""
+    engine, sessions = factory(tmp_path)
+    service, manager, bus = runtime(sessions)
+    try:
+        async with sessions() as session:
+            await jobs.add_job(session, parent(
+                "single", job_type="single", variant_id="audio", status="downloading",
+                destination="plex_music", keep_app_copy=False, progress_percent=40.0,
+            ))
+            await session.commit()
+        assert await _grouped_flag(sessions, "single") is False
+        async with sessions() as session:
+            await session.execute(update(DownloadJob).values(plex_music_grouped=grouped))
+            await session.commit()
+        await manager._recover_interrupted_jobs()
+        async with sessions() as session:
+            record = await jobs.get_job_any_owner(session, "single")
+        assert record is not None
+        assert (record.status, record.error_code) == ("failed", "interrupted_by_restart")
+        assert record.plex_music_grouped is grouped
+        retried = await service.retry_job(Actor(id="owner"), "single")
+        assert retried is not None and retried.status == "queued"
+        assert await _grouped_flag(sessions, "single") is grouped
+        assert bus.events and all(
+            not any("grouped" in key for key in e["data"]) for e in bus.events)
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("status,marker,statuses", [
     *[(s, m, ["downloading", "completed"]) for s in ("completed", "failed", "cancelled")

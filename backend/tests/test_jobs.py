@@ -2322,6 +2322,13 @@ def _copy_flags(settings: Settings) -> list[tuple[int, int]]:
         ).fetchall()
 
 
+def _grouped_flags(settings: Settings) -> list[int]:
+    with sqlite3.connect(settings.state_dir / "downloader.db") as connection:
+        return [row[0] for row in connection.execute(
+            "SELECT plex_music_grouped FROM download_jobs ORDER BY id"
+        ).fetchall()]
+
+
 _INVALID_REQUEST = {
     "code": "invalid_request",
     "message": "The request payload is invalid.",
@@ -2413,6 +2420,9 @@ class TestLibraryCopyRequest:
         assert set(job) == set(app_job)
         assert "library_copy" not in job and "library_copy_requested" not in job
         assert sorted(_copy_flags(settings)) == [(0, 0), (0, 0)]
+        # M7-PlexLayout grouped flag: persisted False, never exposed.
+        assert not any("grouped" in key for key in job)
+        assert _grouped_flags(settings) == [0, 0]
 
     @pytest.mark.parametrize(
         ("variant_id", "destination"),
@@ -2496,6 +2506,7 @@ class TestLibraryCopyRequest:
         assert [entry["id"] for entry in listed] == [job["id"]]
         assert set(listed[0]) == set(job)
         assert _copy_flags(settings) == [(1, 0)]
+        assert _grouped_flags(settings) == [0]
         name = final["final_path"]
         assert sorted(os.listdir(extra[plex_key])) == [name]
         copies = list((settings.library_dir / kind_dir).iterdir())
