@@ -126,6 +126,8 @@ Users are responsible for downloading media they are permitted to access and sav
 
 **Manual platform dropdown removal (approved user decision; v0.1; planned, not implemented; timing: ARCHITECTURE §59 plan item 10).** New Download removes the manual platform dropdown; the URL field and `Analyze` stay. Platform detection is automatic (the Auto Select behaviour below), and the existing Media Preview source badge (icon plus text label, see Platform icons below) stays where the detected platform is shown. Clear feedback for an invalid URL, an unsupported URL and an analysis failure stays (§5). No extra redirect or embed warning is added and no API change is requested: the backend `platform_hint` contract (ARCHITECTURE §45) is unchanged. This supersedes the UI requirements for the dropdown and for the manual-selection mismatch correction below; it does not supersede the API. Until it is implemented, the dropdown described below is the current UI.
 
+**New Download URL select-all on click (approved user decision; v0.1; planned, not implemented; timing: ARCHITECTURE §59 plan item 10).** When the New Download URL field is non-empty, a single click on the field selects the whole text, whether it is a complete link, a partial one or an invalid URL, so pasting then overwrites the old text with the newly pasted link. The click does not start an analysis; the existing `Analyze` flow (explicit action, validation and failure feedback, §5 and §7) is unchanged. No API change. Until it is implemented, the field keeps its current click behaviour.
+
 Current UI (superseded by the removal above): the New Download screen includes a platform dropdown.
 
 Default:
