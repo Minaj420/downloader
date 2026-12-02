@@ -1014,6 +1014,42 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+/* History: number and title stay side by side; the title wraps in the
+   remaining width, so a long title never pushes the number onto its own line. */
+.queue-row-lead {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.queue-row-lead .queue-row-title {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.queue-row-ordinal {
+  flex: none;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* History: added time and source badge wrap on narrow widths. */
+.queue-row-meta {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) 0.6rem;
+  color: var(--color-text-muted);
+  font-size: 0.85rem;
+}
+
+.queue-row-added {
+  font-variant-numeric: tabular-nums;
+}
+
 .queue-row-actions {
   display: flex;
   flex-wrap: wrap;

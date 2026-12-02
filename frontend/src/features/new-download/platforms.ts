@@ -50,6 +50,55 @@ export function platformIconUrl(value: string): string | null {
     : null;
 }
 
+// Conservative explicit allowlist of exact hostnames for History rows. No
+// suffix/wildcard matching (Bandcamp artist subdomains are not listed) and no
+// generic fallback: anything not listed here gets no badge.
+const KNOWN_HOSTS: Readonly<Record<string, string>> = {
+  "youtube.com": "youtube",
+  "www.youtube.com": "youtube",
+  "m.youtube.com": "youtube",
+  "youtu.be": "youtube",
+  "music.youtube.com": "youtube_music",
+  "soundcloud.com": "soundcloud",
+  "www.soundcloud.com": "soundcloud",
+  "m.soundcloud.com": "soundcloud",
+  "on.soundcloud.com": "soundcloud",
+  "bandcamp.com": "bandcamp",
+  "www.bandcamp.com": "bandcamp",
+  "vimeo.com": "vimeo",
+  "www.vimeo.com": "vimeo",
+  "player.vimeo.com": "vimeo",
+  "twitch.tv": "twitch",
+  "www.twitch.tv": "twitch",
+  "m.twitch.tv": "twitch",
+  "tiktok.com": "tiktok",
+  "www.tiktok.com": "tiktok",
+  "vm.tiktok.com": "tiktok",
+  "instagram.com": "instagram",
+  "www.instagram.com": "instagram",
+  "x.com": "twitter",
+  "www.x.com": "twitter",
+  "twitter.com": "twitter",
+  "www.twitter.com": "twitter",
+  "mobile.twitter.com": "twitter",
+  "reddit.com": "reddit",
+  "www.reddit.com": "reddit",
+  "old.reddit.com": "reddit",
+};
+
+/** Platform value for a stored source URL by exact known hostname, else null. */
+export function knownPlatformForUrl(sourceUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(sourceUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(KNOWN_HOSTS, host) ? KNOWN_HOSTS[host] : null;
+}
+
 export function platformLabel(value: string): string {
   return PLATFORM_OPTIONS.find((option) => option.value === value)?.label ?? value;
 }

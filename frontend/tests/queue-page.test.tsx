@@ -237,6 +237,176 @@ describe("QueuePage lists", () => {
   });
 });
 
+describe("QueuePage History row number, source and added time", () => {
+  // Built from local-time components so the expectation holds in any machine timezone.
+  const local = (year: number, month: number, day: number, hour: number, minute: number, second = 0) =>
+    new Date(year, month - 1, day, hour, minute, second).toISOString();
+
+  const hist = (id: string, sourceUrl: string, overrides: Partial<Job> = {}) =>
+    job(id, { status: "completed", source_url: sourceUrl, ...overrides });
+
+  const BADGES = ["YouTube", "YouTube Music", "SoundCloud", "Bandcamp", "Vimeo", "Twitch", "TikTok", "Instagram", "X / Twitter", "Reddit"];
+  const badgesIn = (title: string) => BADGES.filter((label) => row(title).queryByText(label) != null);
+
+  it.each([
+    ["https://www.youtube.com/watch?v=abc", "YouTube"],
+    ["https://youtu.be/abc", "YouTube"],
+    ["https://www.youtube.com/shorts/abc", "YouTube"],
+    ["https://music.youtube.com/watch?v=abc", "YouTube Music"],
+    ["https://soundcloud.com/a/b", "SoundCloud"],
+    ["https://bandcamp.com/", "Bandcamp"],
+    ["https://vimeo.com/1", "Vimeo"],
+    ["https://x.com/a/status/1", "X / Twitter"],
+    ["HTTPS://WWW.REDDIT.COM/r/a", "Reddit"],
+  ])("shows the %s badge only as %s with its icon", async (url, label) => {
+    server.pages.set("", { jobs: [hist("h", url)], next_cursor: null });
+    await mount();
+    expect(badgesIn("Job h")).toEqual([label]);
+    const badge = row("Job h").getByText(label);
+    expect(badge).toHaveClass("badge-platform");
+    expect(badge.querySelector("img.platform-icon")).not.toBeNull();
+  });
+
+  it.each([
+    "https://example.com",
+    "https://youtube.com.evil.example/watch",
+    "https://evil.example/?u=https://www.youtube.com/watch",
+    "https://www.youtube.com@evil.example/",
+    "https://notyoutube.com/",
+    "https://fakemusic.youtube.com.example/",
+    "https://artist.bandcamp.com/album/x",
+    "https://evil.example/youtube.com",
+    "https://bit.ly/abc",
+    "ftp://www.youtube.com/x",
+    "javascript:youtube.com",
+    "not a url",
+    "",
+  ])("shows no badge for %j", async (url) => {
+    server.pages.set("", { jobs: [hist("h", url)], next_cursor: null });
+    await mount();
+    expect(badgesIn("Job h")).toEqual([]);
+    expect(row("Job h").queryByText("Other")).not.toBeInTheDocument();
+    expect(rowItem("Job h").querySelector(".badge-platform")).toBeNull();
+  });
+
+  it("shows the first-added time as local DD.MM.YYYY HH:mm, not completion/update time, on completed, failed and cancelled rows", async () => {
+    const created = local(2026, 11, 3, 9, 5, 42);
+    const later = { completed_at: local(2026, 12, 25, 18, 30), updated_at: local(2026, 12, 26, 19, 45) };
+    server.pages.set("", {
+      jobs: [
+        hist("c", "https://example.com", { created_at: created, ...later }),
+        hist("f", "https://example.com", { status: "failed", error: retryable, created_at: created, ...later }),
+        hist("x", "https://example.com", { status: "cancelled", created_at: created, ...later }),
+      ],
+      next_cursor: null,
+    });
+    await mount();
+    for (const title of ["Job c", "Job f", "Job x"]) {
+      const summary = rowItem(title).querySelector(".queue-row-summary") as HTMLElement;
+      expect(summary).toHaveTextContent("03.11.2026 09:05");
+      expect(summary.textContent).not.toMatch(/09:05:42|25\.12\.2026|26\.12\.2026|18:30|19:45/);
+      expect(summary.querySelector("time")).toHaveAttribute("datetime", created);
+    }
+  });
+
+  it("omits the added time for an invalid created_at and keeps the row usable", async () => {
+    server.pages.set("", { jobs: [hist("h", "https://vimeo.com/1", { created_at: "nonsense" })], next_cursor: null });
+    await mount();
+    expect(rowItem("Job h").querySelector("time")).toBeNull();
+    expect(row("Job h").queryByText(/Added/)).not.toBeInTheDocument();
+    expect(row("Job h").getByText("Vimeo")).toBeInTheDocument();
+    expect(row("Job h").getByRole("button", { name: "Details" })).toBeInTheDocument();
+  });
+
+  it("does not show number, added time or badge on Active rows and sends no per-row request", async () => {
+    server.active = [job("a", { status: "downloading", source_url: "https://www.youtube.com/watch?v=1" })];
+    server.pages.set("", { jobs: [hist("h", "https://www.youtube.com/watch?v=1")], next_cursor: null });
+    await mount();
+    expect(rowItem("Job a").querySelector(".queue-row-ordinal, .queue-row-lead, time, .badge-platform")).toBeNull();
+    expect(row("Job h").getByText("1.")).toBeInTheDocument();
+    expect(row("Job h").getByText("YouTube")).toBeInTheDocument();
+    expect(count((url) => url.includes("/activity") || /\/api\/v1\/jobs\/[^?]/.test(url))).toBe(0);
+  });
+
+  it("keeps the row number before the title and Details, without changing the access label", async () => {
+    server.pages.set("", { jobs: [hist("h", "https://vimeo.com/1")], next_cursor: null });
+    await mount();
+    const summary = rowItem("Job h").querySelector(".queue-row-summary") as HTMLElement;
+    const order = Array.from(summary.querySelectorAll(".queue-row-ordinal, .queue-row-title, .queue-row-meta, button"))
+      .map((element) => (element.tagName === "BUTTON" ? `button:${element.textContent}` : element.className));
+    expect(order[0]).toBe("queue-row-ordinal");
+    expect(order[1]).toBe("queue-row-title");
+    expect(order[2]).toBe("queue-row-meta");
+    expect(order.at(-1)).toBe("button:Details");
+    // Only ordinal and title are grouped (they stay together on narrow widths).
+    const lead = summary.querySelector(".queue-row-lead") as HTMLElement;
+    expect(Array.from(lead.children).map((child) => child.className)).toEqual(["queue-row-ordinal", "queue-row-title"]);
+    expect(lead.parentElement).toHaveClass("queue-row-main");
+  });
+
+  const numberOf = (title: string) =>
+    rowItem(title).querySelector(".queue-row-ordinal")?.textContent;
+
+  it("numbers rows contiguously from 1, continues on Load more and recomputes when a row leaves", async () => {
+    server.pages.set("", {
+      jobs: [hist("h1", "https://vimeo.com/1", { created_at: at(9) }), hist("h2", "https://vimeo.com/2", { created_at: at(8) })],
+      next_cursor: "c2",
+    });
+    server.pages.set("c2", { jobs: [hist("h3", "https://vimeo.com/3", { created_at: at(7) })], next_cursor: null });
+    const { stream, user } = await mount();
+    expect(["Job h1", "Job h2"].map(numberOf)).toEqual(["1.", "2."]);
+
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await settle();
+    expect(rowTitles(historyRegion())).toEqual(["Job h1", "Job h2", "Job h3"]);
+    expect(["Job h1", "Job h2", "Job h3"].map(numberOf)).toEqual(["1.", "2.", "3."]);
+
+    // A Retry-style transition (SSE) moves h2 to Active: the rest renumber without gaps.
+    stream.emit("job.updated", job("h2", { status: "queued", updated_at: at(30), created_at: at(8) }));
+    expect(rowTitles(historyRegion())).toEqual(["Job h1", "Job h3"]);
+    expect(["Job h1", "Job h3"].map(numberOf)).toEqual(["1.", "2."]);
+    expect(rowItem("Job h2").querySelector(".queue-row-ordinal")).toBeNull();
+  });
+
+  it("keeps the first-added time through a real Retry POST: Active in between, same time back in History", async () => {
+    const created = local(2026, 11, 3, 9, 5);
+    const url = "https://vimeo.com/1";
+    // Completion/update times differ from creation, before and after Retry.
+    const failed = hist("h", url, {
+      status: "failed", error: retryable, created_at: created,
+      updated_at: local(2026, 12, 25, 18, 30), completed_at: local(2026, 12, 25, 18, 30),
+    });
+    server.pages.set("", { jobs: [failed], next_cursor: null });
+    // The backend keeps created_at on Retry; only status/updated_at change.
+    server.actions.set("/api/v1/jobs/h/retry", () => Promise.resolve(json(
+      hist("h", url, { status: "queued", created_at: created, updated_at: local(2026, 12, 26, 7, 15), completed_at: null }),
+    )));
+    const { stream, user } = await mount();
+    expect(row("Job h").getByText("03.11.2026 09:05")).toBeInTheDocument();
+
+    await user.click(row("Job h").getByRole("button", { name: "Retry" }));
+    await settle();
+    expect(count((u) => u === "/api/v1/jobs/h/retry")).toBe(1);
+    expect(server.fetch.mock.calls.filter(([input]) => String(input) === "/api/v1/jobs/h/retry")[0][1]?.method).toBe("POST");
+    // Intermediate: Active only (no number/added/badge), not in History.
+    expect(rowTitles(activeRegion())).toEqual(["Job h"]);
+    expect(rowTitles(historyRegion())).toEqual([]);
+    expect(rowItem("Job h").querySelector(".queue-row-ordinal, .queue-row-lead, time, .badge-platform")).toBeNull();
+
+    stream.emit("job.failed", hist("h", url, {
+      status: "failed", error: retryable, created_at: created,
+      updated_at: local(2026, 12, 26, 7, 45), completed_at: local(2026, 12, 26, 7, 45),
+    }));
+    expect(rowTitles(activeRegion())).toEqual([]);
+    expect(rowTitles(historyRegion())).toEqual(["Job h"]);
+    const summary = rowItem("Job h").querySelector(".queue-row-summary") as HTMLElement;
+    expect(summary).toHaveTextContent("03.11.2026 09:05");
+    expect(summary.querySelector("time")).toHaveAttribute("datetime", created);
+    expect(summary.textContent).not.toMatch(/26\.12\.2026|07:15|07:45|25\.12\.2026|18:30/);
+    expect(numberOf("Job h")).toBe("1.");
+  });
+});
+
 describe("QueuePage reconcile", () => {
   it("never inserts unknown SSE jobs/activity and coalesces them into one merge plus one trailing", async () => {
     const { stream } = await mount();

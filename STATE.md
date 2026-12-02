@@ -8,8 +8,8 @@
 ## Sıradaki iş
 - M7-PlexLayout kapandı; kapsamda plansız v0.1 zorunluluğu yok. Önceki homelab Compose/Plex smoke PASS; kullanıcı Unicode düzeltmesinde otomatik testi yeterli buldu. Should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
 - M6.7 kapandı: kullanıcı Compose kapak 3/3; Clear History 23 kayıt, Library korundu; plansız v0.1 zorunluluğu yok. Should-fix: ARCH §14 eski yalnız-etiket tekrar denemesi.
-- v0.1 arayüz paketi (ARCH §59.10): UI-AUDIO-SOURCE kapandı, 2 Aralık homelab Compose 3/3 PASS (Original/MP3 oynatma, Video → Audio sıfırlama). Sırada UI-HISTORY-ROW: History kaynak rozeti ve tamamlanma tarihi.
-- Toplu Compose smoke bekliyor: menüsüz algılama, kaynak rozeti, URL tıklamada tümünü seçme, özel düğme olmadan yerleşik yapıştırma ve açık Analyze; YouTube Music tekil/albüm/video listesinde Audio varsayılanı, Video/kalite geçişi, yeniden analizde sıfırlama.
+- v0.1 arayüz paketi (ARCH §59.10): UI-AUDIO-SOURCE kapandı, 2 Aralık homelab Compose 3/3 PASS. UI-HISTORY-ROW uygulandı; should-fix: SPEC §17 girişinde tarih ve rozetin gösterim koşulları. Sırada Active/kuyruktaki işin detayını kendi kartında açma; eksik History satırıyla birlikteyken öncelik açık.
+- Toplu Compose smoke bekliyor: menüsüz algılama/rozet, URL tıklamada tümünü seçme, yerleşik yapıştırma ve açık Analyze; YouTube Music tekil/albüm/video listesinde Audio varsayılanı, Video/kalite geçişi ve yeniden analizde sıfırlama; History ilk eklenme tarih-saati (UTC dışı tarayıcıda), kesin alan adı rozeti ve Load more/satır çıkışında kesintisiz sıra.
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.
 - M6-Q20 kapandı: Compose seçici/Ses PASS, Shorts 4/4, 1080×1920 doğrulandı; tavan dışı yedek otomatik PASS, uygun canlı kaynak yok, kullanıcı kapanışı onayladı. Katalog eşleşmesi (§16) gerekirse önce koleksiyonlarda.

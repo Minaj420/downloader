@@ -20,19 +20,22 @@ import { canRetryJob, savedToLabel, type Job } from "../api/jobs";
 const detailDomId = (id: string) => `queue-detail-${id}`;
 const activityDomId = (id: string) => `queue-activity-${id}`;
 
-function JobRows({ jobs, view, controller, renderDetail }: {
+function JobRows({ jobs, view, controller, renderDetail, numbered }: {
   jobs: Job[];
   view: QueueView;
   controller: QueueController;
+  /** History: number rows 1..n by their position in this rendered array. */
+  numbered?: boolean;
   /** Inline panel for a row (History only); the Active detail stays at the top. */
   renderDetail?: (job: Job) => ReactNode;
 }) {
   return (
     <ul className="queue-list">
-      {jobs.map((job) => (
+      {jobs.map((job, index) => (
         <QueueJobRow
           key={job.id}
           job={job}
+          ordinal={numbered ? index + 1 : undefined}
           pendingAction={view.pending[job.id]}
           error={view.errorSurfaces[job.id] === "detail" ? undefined : view.errors[job.id]}
           detailOpen={findDetail(view, job.id) != null}
@@ -318,6 +321,7 @@ export function QueuePage() {
           ? (
             <JobRows
               jobs={lists.history}
+              numbered
               view={view}
               controller={controller}
               renderDetail={(job) => {

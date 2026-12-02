@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { canRetryJob, isActiveJob, type Job } from "../../api/jobs";
 import { formatFileSize } from "../new-download/format";
+import { knownPlatformForUrl, platformIconUrl, platformLabel } from "../new-download/platforms";
 import { QUEUE_STATUS_LABELS } from "./queueState";
 import type { QueueAction } from "./useQueue";
 
@@ -11,11 +12,23 @@ interface QueueJobRowProps {
   detailOpen: boolean;
   /** DOM id of this job's detail panel (inline or top), for aria-controls. */
   detailId: string;
+  /** History only: 1-based position in the displayed list (never a DB id). */
+  ordinal?: number;
   onCancel: () => void;
   onRetry: () => void;
   onToggleDetail: () => void;
   /** Inline detail panel (History only), rendered beneath the row summary. */
   children?: ReactNode;
+}
+
+const pad = (value: number) => String(value).padStart(2, "0");
+
+/** Browser-local `DD.MM.YYYY HH:mm` (24h, no seconds); null when invalid. */
+function formatAdded(value: string): string | null {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 /** Compact row: no per-row Activity or children requests until Details opens. */
@@ -25,6 +38,7 @@ export function QueueJobRow({
   error,
   detailOpen,
   detailId,
+  ordinal,
   onCancel,
   onRetry,
   onToggleDetail,
@@ -42,16 +56,44 @@ export function QueueJobRow({
     ? formatFileSize(job.progress.speed_bytes_per_second)
     : null;
   const busy = pendingAction != null;
+  const history = ordinal != null;
+  const added = history ? formatAdded(job.created_at) : null;
+  const platform = history ? knownPlatformForUrl(job.source_url) : null;
+  const platformIcon = platform != null ? platformIconUrl(platform) : null;
 
   return (
     <li className="queue-row" aria-label={job.title}>
       <div className="queue-row-summary">
         <div className="queue-row-main">
-          <span className="queue-row-title">{job.title}</span>
+          {history
+            ? (
+              <span className="queue-row-lead">
+                <span className="queue-row-ordinal">{ordinal}.</span>
+                <span className="queue-row-title">{job.title}</span>
+              </span>
+            )
+            : <span className="queue-row-title">{job.title}</span>}
           <span className={`badge badge-status badge-status-${job.status}`}>
             {QUEUE_STATUS_LABELS[job.status]}
           </span>
         </div>
+        {(added != null || platform != null) && (
+          <p className="queue-row-meta">
+            {added != null && (
+              <span className="queue-row-added">
+                Added <time dateTime={job.created_at}>{added}</time>
+              </span>
+            )}
+            {platform != null && (
+              <span className="badge badge-platform">
+                {platformIcon != null && (
+                  <img className="platform-icon" src={platformIcon} alt="" aria-hidden="true" />
+                )}
+                {platformLabel(platform)}
+              </span>
+            )}
+          </p>
+        )}
         {active && (
           <p className="job-progress-meta">
             <span>{percent}%</span>
