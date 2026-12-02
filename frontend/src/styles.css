@@ -342,38 +342,6 @@ body {
   opacity: 1;
 }
 
-/* URL input with an in-field Paste button at the right inner edge. The input
-   reserves space only while the button is shown, so text never runs under it. */
-.url-input-group {
-  position: relative;
-  display: flex;
-}
-
-.url-input-group input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.url-input-group input.has-paste-button {
-  padding-right: 4.75rem;
-}
-
-.url-input-group .paste-button {
-  position: absolute;
-  top: 0.25rem;
-  right: 0.25rem;
-  bottom: 0.25rem;
-  min-height: 0;
-  padding: 0 0.7rem;
-  font-size: 0.875rem;
-}
-
-.field-hint {
-  margin: 0;
-  font-size: 0.875rem;
-  color: var(--color-text-muted);
-}
-
 .form-actions {
   display: flex;
   gap: var(--space-2);
@@ -1461,17 +1429,6 @@ button:disabled {
   .field input,
   .field select {
     font-size: 16px;
-    min-height: 44px;
-  }
-
-  /* URL input height is the same whether Paste is shown or hidden, so a blur
-     never shifts the layout under a pressed Analyze. It fits a 44px Paste
-     target plus its 0.25rem insets and the input border. */
-  .field .url-input-group input {
-    min-height: calc(44px + 0.5rem + 2px);
-  }
-
-  .url-input-group .paste-button {
     min-height: 44px;
   }
 }

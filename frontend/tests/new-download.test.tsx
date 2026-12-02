@@ -343,24 +343,7 @@ beforeEach(() => {
   window.localStorage.clear();
 });
 
-// Fake clipboard for the URL Paste button. `readText: undefined` models a
-// browser without clipboard access; restored after every test.
-let restoreClipboard: (() => void) | null = null;
-function stubClipboard(readText: (() => Promise<string>) | undefined) {
-  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-  Object.defineProperty(navigator, "clipboard", {
-    configurable: true,
-    value: readText ? { readText } : undefined,
-  });
-  restoreClipboard = () => {
-    if (original) Object.defineProperty(navigator, "clipboard", original);
-    else delete (navigator as unknown as Record<string, unknown>).clipboard;
-  };
-}
-
 afterEach(() => {
-  restoreClipboard?.();
-  restoreClipboard = null;
   vi.restoreAllMocks();
 });
 
@@ -1015,200 +998,19 @@ describe("NewDownloadPage", () => {
     expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
   });
 
-  describe("URL Paste button", () => {
+  describe("URL field without a custom Paste button", () => {
     const pasteButton = () => screen.queryByRole("button", { name: "Paste" });
     const pasted = "https://soundcloud.com/artist/sets/test-album";
 
-    it("is hidden at first and by Tab focus, and opens only on click for an empty or filled field", async () => {
-      okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-      stubClipboard(() => Promise.resolve(pasted));
-      const input = screen.getByLabelText<HTMLInputElement>("URL");
-
-      expect(pasteButton()).not.toBeInTheDocument();
-      await user.tab();
-      await user.tab();
-      await user.tab({ shift: true });
-      expect(pasteButton()).not.toBeInTheDocument();
-      input.focus();
-      expect(input).toHaveFocus();
-      expect(pasteButton()).not.toBeInTheDocument();
-
-      await user.click(input); // empty
-      expect(pasteButton()).toBeInTheDocument();
-      expect(pasteButton()).toHaveAttribute("type", "button");
-
-      await user.click(document.body);
-      expect(pasteButton()).not.toBeInTheDocument();
-      await user.type(input, "https://example.com/a");
-      await user.tab();
-      await user.click(input); // filled
-      expect(pasteButton()).toBeInTheDocument();
-    });
-
-    it("replaces the existing URL with the clipboard text without analyzing", async () => {
-      const fetchMock = okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-      const readText = vi.fn(() => Promise.resolve(`  ${pasted}\n`));
-      stubClipboard(readText);
-      const input = screen.getByLabelText<HTMLInputElement>("URL");
-
-      await user.type(input, "https://old.example/x");
-      await user.click(input);
-      expect(readText).not.toHaveBeenCalled(); // click alone never reads
-      await user.click(pasteButton()!);
-      expect(readText).toHaveBeenCalledTimes(1);
-      expect(input).toHaveValue(pasted);
-      expect(fetchMock.mock.calls.some(([url]) => url === "/api/v1/analysis")).toBe(false);
-      expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
-      expect(screen.getByRole("button", { name: "Analyze" })).toBeEnabled();
-
-      // Fills an empty field too.
-      await user.clear(input);
-      await user.click(input);
-      await user.click(pasteButton()!);
-      expect(input).toHaveValue(pasted);
-    });
-
-    it("keeps the button while focus moves input -> button by keyboard, works with Enter, and hides after leaving", async () => {
-      okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-      stubClipboard(() => Promise.resolve(pasted)); // after setup(): it installs its own stub
-      const input = screen.getByLabelText<HTMLInputElement>("URL");
-
-      await user.click(input);
-      await user.tab();
-      expect(pasteButton()).toHaveFocus();
-      await user.keyboard("{Enter}");
-      await waitFor(() => expect(input).toHaveValue(pasted));
-      expect(pasteButton()).toBeInTheDocument();
-
-      await user.tab(); // to Analyze: outside the group
-      expect(pasteButton()).not.toBeInTheDocument();
-    });
-
-    it.each([
-      ["denied", () => Promise.reject(new DOMException("denied", "NotAllowedError"))],
-      ["unavailable", undefined],
-    ] as const)("keeps the current URL and shows guidance when the clipboard is %s", async (_kind, readText) => {
-      const fetchMock = okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-      stubClipboard(readText);
-      const input = screen.getByLabelText<HTMLInputElement>("URL");
-
-      await user.type(input, "https://keep.example/v");
-      await user.click(input);
-      await user.click(pasteButton()!);
-      expect(input).toHaveValue("https://keep.example/v");
-      const hint = await screen.findByRole("status");
-      expect(hint).toHaveTextContent(/Ctrl\+V/);
-      expect(input).toHaveAccessibleDescription(hint.textContent ?? "");
-      expect(fetchMock.mock.calls.some(([url]) => url === "/api/v1/analysis")).toBe(false);
-
-      // Leaving the group hides Paste but keeps value and guidance.
-      await user.tab();
-      await user.tab();
-      expect(pasteButton()).not.toBeInTheDocument();
-      expect(screen.getByRole("status")).toBe(hint);
-      expect(input).toHaveValue("https://keep.example/v");
-    });
-
-    it("keeps guidance while Analyze is pressed, then sends one request and clears it", async () => {
-      const fetchMock = okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-      stubClipboard(() => Promise.reject(new DOMException("denied", "NotAllowedError")));
-      const input = screen.getByLabelText<HTMLInputElement>("URL");
-
-      await user.type(input, singleResult.original_url);
-      await user.click(input);
-      await user.click(pasteButton()!);
-      await screen.findByRole("status");
-
-      const analyze = screen.getByRole("button", { name: "Analyze" });
-      await user.pointer({ keys: "[MouseLeft>]", target: analyze });
-      expect(pasteButton()).not.toBeInTheDocument();
-      expect(screen.getByRole("status")).toBeInTheDocument();
-      expect(input).toHaveValue(singleResult.original_url);
-      expect(fetchMock.mock.calls.some(([url]) => url === "/api/v1/analysis")).toBe(false);
-
-      await user.pointer({ keys: "[/MouseLeft]", target: analyze });
-      await screen.findByText("Test Video");
-      const bodies = fetchMock.mock.calls
-        .filter(([url]) => url === "/api/v1/analysis")
-        .map(([, init]) => JSON.parse(String(init?.body)) as AnalyzeRequest);
-      expect(bodies).toEqual<AnalyzeRequest[]>([{ url: singleResult.original_url, platform_hint: null }]);
-      expect(screen.queryByText(/Ctrl\+V/)).not.toBeInTheDocument();
-    });
-
-    it("clears guidance when the URL really changes", async () => {
-      okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-      stubClipboard(undefined);
-      const input = screen.getByLabelText<HTMLInputElement>("URL");
-
-      await user.click(input);
-      await user.click(pasteButton()!);
-      await screen.findByRole("status");
-      await user.type(input, "h");
-      expect(screen.queryByRole("status")).not.toBeInTheDocument();
-      expect(input).not.toHaveAttribute("aria-describedby");
-    });
-
-    it("analyzes the pasted URL only after Enter in the URL input", async () => {
-      const fetchMock = okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-      stubClipboard(() => Promise.resolve(singleResult.original_url));
-      const input = screen.getByLabelText<HTMLInputElement>("URL");
-      const analysisCalls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/v1/analysis");
-
-      await user.click(input);
-      await user.click(pasteButton()!);
-      await waitFor(() => expect(input).toHaveValue(singleResult.original_url));
-      expect(analysisCalls()).toHaveLength(0);
-
-      await user.keyboard("{Enter}");
-      await screen.findByText("Test Video");
-      expect(analysisCalls()).toHaveLength(1);
-      expect(JSON.parse(String(analysisCalls()[0]?.[1]?.body))).toEqual<AnalyzeRequest>({
-        url: singleResult.original_url,
-        platform_hint: null,
-      });
-    });
-
-    it("does not erase the current URL when the clipboard is empty", async () => {
-      okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-      stubClipboard(() => Promise.resolve("   "));
-      const input = screen.getByLabelText<HTMLInputElement>("URL");
-
-      await user.type(input, "https://keep.example/v");
-      await user.click(input);
-      await user.click(pasteButton()!);
-      expect(input).toHaveValue("https://keep.example/v");
-    });
-
-    it("ignores a late clipboard answer after the user typed", async () => {
-      const pending = deferred<string>();
-      okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-      stubClipboard(() => pending.promise);
-      const input = screen.getByLabelText<HTMLInputElement>("URL");
-
-      await user.click(input);
-      await user.click(pasteButton()!);
-      await user.type(input, "https://typed.example/z");
-      await act(async () => pending.resolve(pasted));
-      expect(input).toHaveValue("https://typed.example/z");
-    });
-
-    it("keeps select-all on click and native paste working with the button visible", async () => {
+    it("keeps select-all on click and native paste working, with no custom Paste button", async () => {
       okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
       const { user } = await renderNewDownload();
       const input = screen.getByLabelText<HTMLInputElement>("URL");
 
+      expect(pasteButton()).not.toBeInTheDocument();
       await user.type(input, "not a url");
       await user.click(input);
-      expect(pasteButton()).toBeInTheDocument();
+      expect(pasteButton()).not.toBeInTheDocument();
       expect(input.selectionStart).toBe(0);
       expect(input.selectionEnd).toBe("not a url".length);
       await user.paste(pasted);
