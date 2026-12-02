@@ -974,8 +974,8 @@ describe("QueuePage inline History details", () => {
     expect(row("Job g").getByRole("button", { name: "Hide details" })).toHaveAttribute("aria-controls", "queue-detail-g");
   });
 
-  it("keeps the Active panel at the top, outside the row", async () => {
-    server.active = [job("a", { status: "downloading" })];
+  it("renders a listed Active panel inside its own card, once, with no upper copy", async () => {
+    server.active = [job("a", { status: "downloading" }), job("b", { created_at: at(3) })];
     server.jobs.set("a", job("a", { status: "downloading" }));
     server.activity.set("a", []);
     const { user } = await mount();
@@ -983,11 +983,15 @@ describe("QueuePage inline History details", () => {
     await settle();
 
     const panel = screen.getByRole("region", { name: "Job details" });
-    expect(rowItem("Job a")).not.toContainElement(panel);
-    expect(within(activeRegion().getByRole("list")).queryByRole("region", { name: "Job details" })).not.toBeInTheDocument();
-    expect(panel.compareDocumentPosition(screen.getByRole("region", { name: "Active and queued" })))
-      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(row("Job a").getByRole("button", { name: "Hide details" })).toHaveAttribute("aria-controls", "queue-detail-a");
+    expect(screen.getAllByRole("region", { name: "Job details" })).toHaveLength(1);
+    expect(document.querySelectorAll("#queue-detail-a")).toHaveLength(1);
+    // Nested in the Active section, directly beneath the row summary of its own card only.
+    expect(activeRegion().getByRole("region", { name: "Job details" })).toBe(panel);
+    expect(rowItem("Job a")).toContainElement(panel);
+    expect(rowItem("Job a").lastElementChild).toBe(panel);
+    expect(rowItem("Job b")).not.toContainElement(panel);
+    expect(historyRegion().queryByRole("region", { name: "Job details" })).not.toBeInTheDocument();
+    expect(row("Job a").getByRole("button", { name: "Hide details" })).toHaveAttribute("aria-controls", panel.id);
     expect(panel.id).toBe("queue-detail-a");
   });
 
@@ -1013,16 +1017,16 @@ describe("QueuePage inline History details", () => {
     expect(row("Job f").getByRole("button", { name: "Details" })).not.toHaveAttribute("aria-controls");
   });
 
-  it("keeps a usable Close details on the top Active panel", async () => {
+  it("closes an Active card panel via the row Hide details only (no Close details inside)", async () => {
     server.active = [job("a", { status: "downloading" })];
     server.jobs.set("a", job("a", { status: "downloading" }));
     server.activity.set("a", []);
     const { user } = await mount();
     await user.click(row("Job a").getByRole("button", { name: "Details" }));
     await settle();
-    expect(screen.getAllByRole("button", { name: "Close details" })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Close details" })).not.toBeInTheDocument();
 
-    await user.click(detailRegion().getByRole("button", { name: "Close details" }));
+    await user.click(row("Job a").getByRole("button", { name: "Hide details" }));
     expect(screen.queryByRole("region", { name: "Job details" })).not.toBeInTheDocument();
     expect(row("Job a").getByRole("button", { name: "Details" })).toHaveAttribute("aria-expanded", "false");
   });
@@ -1094,7 +1098,7 @@ describe("QueuePage inline History details", () => {
     expect(document.querySelectorAll("#queue-detail-f")).toHaveLength(1);
   });
 
-  it("relocates the panel to the top on inline Retry, keeps one panel and moves focus to it", async () => {
+  it("relocates the panel to its Active card on inline Retry, keeps one panel and moves focus to it", async () => {
     seed();
     server.actions.set("/api/v1/jobs/f/retry", () => Promise.resolve(json(job("f", { status: "queued", updated_at: at(9) }))));
     const { user } = await mount();
@@ -1108,7 +1112,8 @@ describe("QueuePage inline History details", () => {
     expect(rowTitles(historyRegion())).toEqual(["Job g"]);
     expect(screen.getAllByRole("region", { name: "Job details" })).toHaveLength(1);
     const panel = screen.getByRole("region", { name: "Job details" });
-    expect(rowItem("Job f")).not.toContainElement(panel);
+    expect(rowItem("Job f")).toContainElement(panel);
+    expect(activeRegion().getByRole("region", { name: "Job details" })).toBe(panel);
     expect(panel).toHaveFocus();
     expect(detailRegion().getByText("Queued")).toBeInTheDocument();
     expect(row("Job f").getByRole("button", { name: "Hide details" })).toHaveAttribute("aria-controls", "queue-detail-f");
@@ -1178,7 +1183,7 @@ describe("QueuePage Activity expanded state and Retry focus", () => {
     expect(detailRegion().getByText("Saw f")).toBeInTheDocument();
   });
 
-  it("keeps Activity expanded when inline Retry relocates the panel to the top", async () => {
+  it("keeps Activity expanded when inline Retry relocates the panel to its Active card", async () => {
     seed();
     server.actions.set("/api/v1/jobs/f/retry", () => Promise.resolve(json(job("f", { status: "queued", updated_at: at(9) }))));
     const { user } = await mount();
@@ -1187,7 +1192,7 @@ describe("QueuePage Activity expanded state and Retry focus", () => {
     await user.click(detailRegion().getByRole("button", { name: "Retry" }));
     await settle();
     expect(rowTitles(activeRegion())).toEqual(["Job f"]);
-    expect(rowItem("Job f")).not.toContainElement(screen.getByRole("region", { name: "Job details" }));
+    expect(activeRegion().getByRole("region", { name: "Job details" })).toBe(screen.getByRole("region", { name: "Job details" }));
     expect(activityToggle()).toHaveAttribute("aria-expanded", "true");
     expect(detailRegion().getByText("Saw f")).toBeInTheDocument();
   });
@@ -1697,6 +1702,9 @@ describe("QueuePage multiple History details", () => {
   const topPanels = () => regions().filter((element) =>
     !screen.getByRole("region", { name: "History" }).contains(element) &&
     !screen.getByRole("region", { name: "Active and queued" }).contains(element));
+  // Details nested in an Active/queued card (at most one is ever open).
+  const activeCards = () => regions().filter((element) =>
+    screen.getByRole("region", { name: "Active and queued" }).contains(element));
   const inlineIn = (title: string) => within(rowItem(title)).queryAllByRole("region", { name: "Job details" });
 
   function seed(history: Job[], active: Job[] = []) {
@@ -1862,26 +1870,244 @@ describe("QueuePage multiple History details", () => {
     expect(row("Job f").getByRole("button", { name: "Hide details" })).toHaveAttribute("aria-controls", "queue-detail-f");
   });
 
-  it("keeps dropped History selections while an Active top is open and returns them inline", async () => {
+  it("shows the Active card next to the upper History fallback, keeps the other dropped selection hidden and returns it inline", async () => {
     const history = threeHistory().slice(0, 2);
     seed(history, [job("a", { status: "downloading" })]);
     const { stream, user } = await mount();
     for (const title of ["Job a", "Job f", "Job g"]) await open(user, title);
-    expect(topPanels()).toHaveLength(1);
+    expect(activeCards()).toEqual([panelEl("a")]);
+    expect(topPanels()).toHaveLength(0);
     expect(regions()).toHaveLength(3);
 
+    // The reset drops both History rows: g (most recent) is the upper fallback,
+    // and a's card stays visible next to it (coexistence, not hidden by it).
     await reset(stream, [job("h", { status: "completed", created_at: at(10) })]);
-    expect(regions()).toHaveLength(1);
-    expect(panel("a").getByRole("button", { name: "Close details" })).toBeInTheDocument();
+    expect(regions()).toHaveLength(2);
+    expect(topPanels()).toEqual([panelEl("g")]);
+    expect(panel("g").getByRole("button", { name: "Close details" })).toBeInTheDocument();
+    expect(activeCards()).toEqual([panelEl("a")]);
+    expect(rowItem("Job a")).toContainElement(panelEl("a"));
+    // Only the upper fallback has Close details; the Active card has none.
+    expect(screen.getAllByRole("button", { name: "Close details" })).toHaveLength(1);
+    expect(panelEl("f")).toBeNull();
 
     await reset(stream, history, null);
     expect(regions()).toHaveLength(3);
     expect(inlineIn("Job f")).toHaveLength(1);
     expect(inlineIn("Job g")).toHaveLength(1);
-    expect(topPanels()).toEqual([panelEl("a")]);
+    expect(topPanels()).toHaveLength(0);
+    expect(activeCards()).toEqual([panelEl("a")]);
   });
 
-  it("moves a delayed inline Retry into the top, closes the replaced Active detail and keeps other History details", async () => {
+  it("opening an Active card does not hide an already open History fallback; another Active card replaces only the previous Active one", async () => {
+    const f = failedJob("f", { created_at: at(9) });
+    seed([f], [job("a", { status: "downloading" }), job("b", { status: "downloading", created_at: at(1) })]);
+    const { stream, user } = await mount();
+    await open(user, "Job f");
+    await reset(stream, [job("h", { status: "completed", created_at: at(10) })]);
+    expect(topPanels()).toEqual([panelEl("f")]);
+
+    await open(user, "Job a");
+    expect(topPanels()).toEqual([panelEl("f")]);
+    expect(activeCards()).toEqual([panelEl("a")]);
+    expect(regions()).toHaveLength(2);
+
+    await open(user, "Job b");
+    expect(topPanels()).toEqual([panelEl("f")]);
+    expect(activeCards()).toEqual([panelEl("b")]);
+    expect(panelEl("a")).toBeNull();
+    expect(row("Job a").getByRole("button", { name: "Details" })).toHaveAttribute("aria-expanded", "false");
+    expect(row("Job b").getByRole("button", { name: "Hide details" })).toHaveAttribute("aria-controls", "queue-detail-b");
+    expect(regions()).toHaveLength(2);
+
+    // Closing the fallback (or the card) never promotes or reopens anything.
+    await user.click(panel("f").getByRole("button", { name: "Close details" }));
+    expect(regions()).toEqual([panelEl("b")]);
+    await user.click(row("Job b").getByRole("button", { name: "Hide details" }));
+    expect(regions()).toHaveLength(0);
+  });
+
+  it("follows a settled Active card into its History row, keeping Activity expanded and one panel", async () => {
+    const a = job("a", { status: "downloading", created_at: at(9) });
+    seed([job("g", { status: "completed", created_at: at(8) })], [a]);
+    const { stream, user } = await mount();
+    await open(user, "Job g");
+    await open(user, "Job a");
+    await user.click(panel("a").getByRole("button", { name: /Activity/ }));
+    expect(activeCards()).toEqual([panelEl("a")]);
+    expect(panel("a").getByText("Saw a")).toBeInTheDocument();
+
+    stream.emit("job.completed", job("a", { status: "completed", created_at: at(9), updated_at: at(20) }));
+    await settle();
+    expect(rowTitles(activeRegion())).toEqual([]);
+    expect(rowTitles(historyRegion())).toEqual(["Job a", "Job g"]);
+    expect(activeCards()).toHaveLength(0);
+    expect(topPanels()).toHaveLength(0);
+    expect(regions()).toHaveLength(2);
+    expect(document.querySelectorAll("#queue-detail-a")).toHaveLength(1);
+    expect(inlineIn("Job a")).toEqual([panelEl("a")]);
+    expect(rowItem("Job a").lastElementChild).toBe(panelEl("a"));
+    expect(panel("a").getByRole("button", { name: /Activity/ })).toHaveAttribute("aria-expanded", "true");
+    expect(panel("a").getByText("Saw a")).toBeInTheDocument();
+    expect(panel("a").queryByRole("button", { name: "Close details" })).not.toBeInTheDocument();
+    expect(row("Job a").getByRole("button", { name: "Hide details" })).toHaveAttribute("aria-controls", "queue-detail-a");
+    // The other open History detail is untouched; nothing was re-requested for it.
+    expect(inlineIn("Job g")).toHaveLength(1);
+    expect(count((url) => url === "/api/v1/jobs/g")).toBe(1);
+  });
+
+  it("keeps a rowless Active detail in the upper panel (Retry access) and moves it to its card once the row is listed", async () => {
+    seed([failedJob("f", { created_at: at(9) })]);
+    const { stream, user } = await mount();
+    await open(user, "Job f");
+    await user.click(panel("f").getByRole("button", { name: /Activity/ }));
+    await reset(stream, [job("h", { status: "completed", created_at: at(10) })]);
+    expect(topPanels()).toEqual([panelEl("f")]);
+    // The rowless fallback keeps its Retry access on the upper panel.
+    expect(panel("f").getByRole("button", { name: "Retry" })).toBeInTheDocument();
+
+    // SSE says f is queued again while no Active row exists yet: still the upper panel.
+    const queuedF = job("f", { status: "queued", created_at: at(9), updated_at: at(20) });
+    stream.emit("job.updated", queuedF);
+    expect(topPanels()).toEqual([panelEl("f")]);
+    expect(activeCards()).toHaveLength(0);
+    expect(rowTitles(activeRegion())).toEqual([]);
+    expect(panel("f").getByText("Queued")).toBeInTheDocument();
+
+    // The listing now has the Active card: the detail follows it there, once.
+    server.active = [queuedF];
+    server.jobs.set("f", queuedF);
+    await reset(stream, [job("h", { status: "completed", created_at: at(10) })]);
+    expect(rowTitles(activeRegion())).toEqual(["Job f"]);
+    expect(topPanels()).toHaveLength(0);
+    expect(activeCards()).toEqual([panelEl("f")]);
+    expect(regions()).toHaveLength(1);
+    expect(rowItem("Job f")).toContainElement(panelEl("f"));
+    expect(panel("f").getByRole("button", { name: /Activity/ })).toHaveAttribute("aria-expanded", "true");
+    expect(panel("f").queryByRole("button", { name: "Close details" })).not.toBeInTheDocument();
+    expect(row("Job f").getByRole("button", { name: "Hide details" })).toHaveAttribute("aria-controls", "queue-detail-f");
+  });
+
+  describe("focus when a rowless upper Active panel moves into its card on a delayed list", () => {
+    const queuedF = () => job("f", { status: "queued", created_at: at(9), updated_at: at(20) });
+    const head = () => [job("h", { status: "completed", created_at: at(10) })];
+
+    // f is rowless Active in the upper panel; the next scoped active list is held.
+    async function rowlessUpperWithHeldList() {
+      seed([failedJob("f", { created_at: at(9) })]);
+      const { stream, user } = await mount();
+      await open(user, "Job f");
+      await reset(stream, head());
+      stream.emit("job.updated", queuedF());
+      await settle();
+      expect(topPanels()).toEqual([panelEl("f")]);
+      const oldPanel = panelEl("f") as HTMLElement;
+      const toggle = panel("f").getByRole("button", { name: /Activity/ });
+      act(() => toggle.focus());
+      expect(toggle).toHaveFocus();
+
+      const held = onceFor((url) => url === "/api/v1/jobs?scope=active");
+      server.active = [queuedF()];
+      server.jobs.set("f", queuedF());
+      stream.open();
+      await settle();
+      // Still waiting for the list: nothing moved, focus untouched.
+      expect(topPanels()).toEqual([oldPanel]);
+      expect(toggle).toHaveFocus();
+      return { held, oldPanel, toggle, user };
+    }
+
+    it("restores focus to the Activity toggle in the new card when focus was inside the old panel", async () => {
+      const { held, oldPanel } = await rowlessUpperWithHeldList();
+      held.resolve(json({ jobs: [queuedF()], next_cursor: null }));
+      await settle();
+
+      expect(activeCards()).toEqual([panelEl("f")]);
+      expect(topPanels()).toHaveLength(0);
+      expect(panelEl("f")).not.toBe(oldPanel);
+      expect(oldPanel.isConnected).toBe(false);
+      expect(rowItem("Job f")).toContainElement(panelEl("f"));
+      expect(panel("f").getByRole("button", { name: /Activity/ })).toHaveFocus();
+    });
+
+    it("does not steal focus from a control the user moved to before the list arrived", async () => {
+      const { held } = await rowlessUpperWithHeldList();
+      const other = row("Job h").getByRole("button", { name: "Details" });
+      act(() => other.focus());
+      expect(other).toHaveFocus();
+
+      held.resolve(json({ jobs: [queuedF()], next_cursor: null }));
+      await settle();
+      expect(activeCards()).toEqual([panelEl("f")]);
+      expect(other).toHaveFocus();
+      expect(panel("f").getByRole("button", { name: /Activity/ })).not.toHaveFocus();
+    });
+
+    it("does not focus the new card when the focused Activity Retry was removed before the move", async () => {
+      seed([failedJob("f", { created_at: at(9) })]);
+      const { stream, user } = await mount();
+      await open(user, "Job f");
+      // The detail's Activity reload after the reset fails: the error row has its own Retry.
+      const failedActivity = onceFor((url) => url === "/api/v1/jobs/f/activity");
+      await reset(stream, head());
+      failedActivity.resolve(serverError());
+      await settle();
+      stream.emit("job.updated", queuedF());
+      await settle();
+      expect(topPanels()).toEqual([panelEl("f")]);
+      await user.click(panel("f").getByRole("button", { name: /Activity/ }));
+      const activityRetry = panel("f").getByRole("button", { name: "Retry" });
+
+      // Clicking it focuses it, then it removes itself while the reload is held.
+      const reloadActivity = onceFor((url) => url === "/api/v1/jobs/f/activity");
+      await user.click(activityRetry);
+      expect(activityRetry.isConnected).toBe(false);
+      expect(panel("f").queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+      expect(document.body).toHaveFocus();
+      expect(topPanels()).toEqual([panelEl("f")]);
+
+      // Only now the delayed Active list arrives and the panel moves to its card.
+      const oldPanel = panelEl("f") as HTMLElement;
+      const held = onceFor((url) => url === "/api/v1/jobs?scope=active");
+      server.active = [queuedF()];
+      server.jobs.set("f", queuedF());
+      stream.open();
+      await settle();
+      expect(topPanels()).toEqual([oldPanel]);
+      expect(document.body).toHaveFocus();
+
+      held.resolve(json({ jobs: [queuedF()], next_cursor: null }));
+      await settle();
+      expect(activeCards()).toEqual([panelEl("f")]);
+      expect(oldPanel.isConnected).toBe(false);
+      expect(document.body).toHaveFocus();
+      expect(panelEl("f")).not.toHaveFocus();
+      expect(panel("f").getByRole("button", { name: /Activity/ })).not.toHaveFocus();
+      reloadActivity.resolve(json({ events: [activity(1, "f", "Saw f")] }));
+      await settle();
+      expect(document.body).toHaveFocus();
+    });
+
+    it("does not take focus when nothing was focused inside the old panel", async () => {
+      seed([failedJob("f", { created_at: at(9) })]);
+      const { stream, user } = await mount();
+      await open(user, "Job f");
+      await reset(stream, head());
+      stream.emit("job.updated", queuedF());
+      await settle();
+      const held = onceFor((url) => url === "/api/v1/jobs?scope=active");
+      server.active = [queuedF()];
+      server.jobs.set("f", queuedF());
+      stream.open();
+      await settle();
+      held.resolve(json({ jobs: [queuedF()], next_cursor: null }));
+      await settle();
+      expect(activeCards()).toEqual([panelEl("f")]);
+      expect(document.body).toHaveFocus();
+    });
+  });
+
+  it("moves a delayed inline Retry into its Active card, closes the replaced Active detail and keeps other History details", async () => {
     seed(threeHistory().slice(0, 2), [job("a", { status: "downloading" })]);
     const retry = deferred();
     server.actions.set("/api/v1/jobs/f/retry", () => retry.promise);
@@ -1889,14 +2115,16 @@ describe("QueuePage multiple History details", () => {
     for (const title of ["Job a", "Job f", "Job g"]) await open(user, title);
 
     await user.click(panel("f").getByRole("button", { name: "Retry" }));
-    expect(topPanels()).toEqual([panelEl("a")]);
+    expect(activeCards()).toEqual([panelEl("a")]);
     expect(inlineIn("Job f")).toHaveLength(1);
     retry.resolve(json(job("f", { status: "queued", created_at: at(9), updated_at: at(9) })));
     await settle();
 
     expect(rowTitles(activeRegion())).toEqual(["Job a", "Job f"]);
-    expect(topPanels()).toEqual([panelEl("f")]);
-    expect(panel("f").getByRole("button", { name: "Close details" })).toBeInTheDocument();
+    expect(topPanels()).toHaveLength(0);
+    expect(activeCards()).toEqual([panelEl("f")]);
+    expect(rowItem("Job f")).toContainElement(panelEl("f"));
+    expect(screen.queryByRole("button", { name: "Close details" })).not.toBeInTheDocument();
     expect(panelEl("f")).toHaveFocus();
     expect(panelEl("a")).toBeNull();
     expect(row("Job a").getByRole("button", { name: "Details" })).toHaveAttribute("aria-expanded", "false");
@@ -1907,12 +2135,13 @@ describe("QueuePage multiple History details", () => {
     // Back to History: inline again; the closed Active detail does not pop back.
     stream.emit("job.completed", job("f", { status: "completed", created_at: at(9), updated_at: at(20) }));
     expect(inlineIn("Job f")).toHaveLength(1);
+    expect(activeCards()).toHaveLength(0);
     expect(topPanels()).toHaveLength(0);
     expect(panelEl("a")).toBeNull();
     expect(regions()).toHaveLength(2);
   });
 
-  it("follows an authoritative SSE or reconcile move to Active into the single top panel", async () => {
+  it("follows an authoritative SSE or reconcile move to Active into the single Active card", async () => {
     seed(threeHistory(), [job("a", { status: "downloading" })]);
     const { stream, user } = await mount();
     await open(user, "Job a");
@@ -1920,7 +2149,9 @@ describe("QueuePage multiple History details", () => {
     await open(user, "Job k");
 
     stream.emit("job.updated", job("g", { status: "queued", created_at: at(8), updated_at: at(20) }));
-    expect(topPanels()).toEqual([panelEl("g")]);
+    expect(activeCards()).toEqual([panelEl("g")]);
+    expect(rowItem("Job g")).toContainElement(panelEl("g"));
+    expect(topPanels()).toHaveLength(0);
     expect(panelEl("a")).toBeNull();
     expect(inlineIn("Job k")).toHaveLength(1);
 
@@ -1929,27 +2160,32 @@ describe("QueuePage multiple History details", () => {
     server.jobs.set("g", job("g", { status: "queued", created_at: at(8), updated_at: at(20) }));
     server.jobs.set("k", queuedK);
     await reset(stream, [failedJob("f", { created_at: at(9) })], null);
-    expect(topPanels()).toEqual([panelEl("k")]);
+    expect(activeCards()).toEqual([panelEl("k")]);
+    expect(rowItem("Job k")).toContainElement(panelEl("k"));
+    expect(topPanels()).toHaveLength(0);
     expect(panelEl("g")).toBeNull();
     expect(regions()).toHaveLength(1);
     // No mutation was sent for these authoritative moves.
     expect(count((url) => url.endsWith("/retry"))).toBe(0);
   });
 
-  it("keeps one Active top panel: opening another Active row replaces it", async () => {
+  it("keeps one Active card: opening another Active row replaces it", async () => {
     seed([], [job("a", { status: "downloading" }), job("b", { status: "downloading", created_at: at(1) })]);
     const { user } = await mount();
     await open(user, "Job a");
     await open(user, "Job b");
     expect(regions()).toHaveLength(1);
-    expect(topPanels()).toEqual([panelEl("b")]);
+    expect(activeCards()).toEqual([panelEl("b")]);
+    expect(topPanels()).toHaveLength(0);
+    expect(inlineIn("Job a")).toHaveLength(0);
+    expect(rowItem("Job b").lastElementChild).toBe(panelEl("b"));
     expect(row("Job a").getByRole("button", { name: "Details" })).toHaveAttribute("aria-expanded", "false");
     expect(row("Job b").getByRole("button", { name: "Hide details" })).toHaveAttribute("aria-controls", "queue-detail-b");
-    await user.click(panel("b").getByRole("button", { name: "Close details" }));
+    await user.click(row("Job b").getByRole("button", { name: "Hide details" }));
     expect(regions()).toHaveLength(0);
   });
 
-  it("keeps a displaced terminal fallback (Activity expanded) hidden after a Retry takes the top, without returning after Close/404", async () => {
+  it("keeps the upper History fallback (Activity expanded) visible when a Retry opens an Active card; Close never promotes", async () => {
     const x = failedJob("x", { created_at: at(9) });
     const t = job("t", { status: "completed", created_at: at(8) });
     seed([x, t]);
@@ -1968,29 +2204,24 @@ describe("QueuePage multiple History details", () => {
     server.jobs.set("x", queuedX);
     await user.click(panel("x").getByRole("button", { name: "Retry" }));
     await settle();
-    expect(topPanels()).toEqual([panelEl("x")]);
-    expect(regions()).toHaveLength(1);
-    // Hidden, not closed: no panel for t is rendered anywhere.
-    expect(panelEl("t")).toBeNull();
-
-    // Manual Close of the new top does not bring t back.
-    await user.click(panel("x").getByRole("button", { name: "Close details" }));
-    await settle();
-    expect(regions()).toHaveLength(0);
-
-    // Reopened x closes via 404 at a reset that still lacks t's row: t stays hidden.
-    await open(user, "Job x");
-    expect(topPanels()).toEqual([panelEl("x")]);
-    server.jobs.delete("x");
-    await reset(stream, [], null);
-    expect(regions()).toHaveLength(0);
-
-    // t's row returns: its still-open panel is inline with Activity data and expanded state kept.
-    await reset(stream, [t], null);
-    expect(inlineIn("Job t")).toHaveLength(1);
-    expect(topPanels()).toHaveLength(0);
+    // x follows its row into the Active card; t stays on top with its state.
+    expect(activeCards()).toEqual([panelEl("x")]);
+    expect(rowItem("Job x")).toContainElement(panelEl("x"));
+    expect(topPanels()).toEqual([panelEl("t")]);
+    expect(regions()).toHaveLength(2);
     expect(panel("t").getByRole("button", { name: /Activity/ })).toHaveAttribute("aria-expanded", "true");
     expect(panel("t").getByText("Saw t")).toBeInTheDocument();
+
+    // Manual Close of the fallback does not promote anything; the card stays.
+    await user.click(panel("t").getByRole("button", { name: "Close details" }));
+    await settle();
+    expect(regions()).toEqual([panelEl("x")]);
+
+    // A 404 for x at the next reset closes only its card; nothing is promoted or reopened.
+    server.jobs.delete("x");
+    server.active = [];
+    await reset(stream, [], null);
+    expect(regions()).toHaveLength(0);
     expect(count((url) => url === "/api/v1/jobs/x/retry")).toBe(1);
   });
 
@@ -2046,17 +2277,19 @@ describe("QueuePage multiple History details", () => {
 
     await user.click(panel("f").getByRole("button", { name: "Retry" }));
     await user.click(panel("g").getByRole("button", { name: "Retry" }));
-    expect(topPanels()).toEqual([panelEl("a")]);
+    expect(activeCards()).toEqual([panelEl("a")]);
 
     retryG.resolve(json(job("g", { status: "queued", created_at: at(8), updated_at: at(20) })));
     await settle();
-    expect(topPanels()).toEqual([panelEl("g")]);
+    expect(activeCards()).toEqual([panelEl("g")]);
+    expect(topPanels()).toHaveLength(0);
     expect(panelEl("a")).toBeNull();
     expect(inlineIn("Job f")).toHaveLength(1);
 
     retryF.resolve(json(job("f", { status: "queued", created_at: at(9), updated_at: at(21) })));
     await settle();
-    expect(topPanels()).toEqual([panelEl("f")]);
+    expect(activeCards()).toEqual([panelEl("f")]);
+    expect(topPanels()).toHaveLength(0);
     expect(panelEl("g")).toBeNull();
     expect(panelEl("a")).toBeNull();
     expect(inlineIn("Job k")).toHaveLength(1);
@@ -2078,10 +2311,11 @@ describe("QueuePage multiple History details", () => {
     for (const entry of moved) server.jobs.set(entry.id, entry);
     await reset(stream, [job("k", { status: "completed", created_at: at(7) })], null);
 
-    // Invariant only: exactly one of the moved details is on top, the others closed.
-    const tops = topPanels();
-    expect(tops).toHaveLength(1);
-    expect(["queue-detail-f", "queue-detail-g"]).toContain(tops[0].id);
+    // Invariant only: exactly one of the moved details is in an Active card, the others closed.
+    const cards = activeCards();
+    expect(cards).toHaveLength(1);
+    expect(["queue-detail-f", "queue-detail-g"]).toContain(cards[0].id);
+    expect(topPanels()).toHaveLength(0);
     expect([panelEl("f"), panelEl("g")].filter((element) => element != null)).toHaveLength(1);
     expect(panelEl("a")).toBeNull();
     expect(inlineIn("Job k")).toHaveLength(1);

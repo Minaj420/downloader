@@ -106,9 +106,11 @@ export interface QueueView {
   /** Open details in opening order (one per job ID). */
   details: readonly QueueDetail[];
   /**
-   * The single upper panel: an Active job's detail, or a History detail whose
-   * row is not loaded. Never a History detail whose row is loaded (that one
-   * is inline). Open details that are neither inline nor top stay hidden.
+   * The single upper panel: a rowless Active job's detail, or a History detail
+   * whose row is not loaded. Never a detail whose row is loaded in History or
+   * Active (that one is inline in its own row/card). A listed Active detail and
+   * an upper History fallback can be visible together. Open details that are
+   * neither inline nor top stay hidden.
    */
   topId: string | null;
 }
@@ -135,9 +137,14 @@ function inHistory(lists: QueueLists, id: string): boolean {
   return lists.history.some((job) => job.id === id);
 }
 
-/** Rendered somewhere: inline under its History row, or as the top panel. */
+function inActive(lists: QueueLists, id: string): boolean {
+  return lists.active.some((job) => job.id === id);
+}
+
+/** Rendered somewhere: inline in its History or Active card, or as the top panel. */
 function detailVisible(view: QueueView, id: string): boolean {
-  return findDetail(view, id) != null && (view.topId === id || inHistory(view.lists, id));
+  return findDetail(view, id) != null &&
+    (view.topId === id || inHistory(view.lists, id) || inActive(view.lists, id));
 }
 
 const LIST_ERROR = "Could not refresh the queue. Check your connection and try again.";
@@ -256,7 +263,7 @@ export class QueueController {
   }
 
   private emit(patch: Partial<QueueView>): void {
-    this.view = this.alignErrorSurfaces(this.placeDetails({ ...this.view, ...patch }));
+    this.view = this.alignErrorSurfaces(this.placeDetails(this.view, { ...this.view, ...patch }));
     if (!this.live) return;
     this.publish(this.view);
     this.syncPolling();
@@ -269,38 +276,51 @@ export class QueueController {
    * so a stale row/response never decides placement, and placement never
    * changes list membership:
    * - a top detail whose row is in History is shown inline, so the top frees;
-   * - an open detail that is Active by its winning snapshot (Active row, or
-   *   rowless after an SSE/GET/Retry response) takes the single top panel.
-   *   When it arrives there, only previous Active selections (the old top
-   *   when Active, any other Active detail) are closed, so they cannot pop
-   *   back. A displaced terminal fallback stays open but hidden (slot,
+   * - at most one open detail is Active by its winning snapshot (Active row,
+   *   or rowless after an SSE/GET/Retry response). When a new one arrives,
+   *   only previous Active selections are closed, so they cannot pop back.
+   *   With an Active row it is shown inside its own card and does not touch
+   *   the top panel (an upper History fallback stays); rowless, it takes the
+   *   single top panel, and it moves to its card once the row is listed. A
+   *   terminal fallback displaced from the top stays open but hidden (slot,
    *   Activity and expanded state kept) and returns inline with its row; it
    *   is never put back on top except by a later reset fallback.
    */
-  private placeDetails(view: QueueView): QueueView {
+  private placeDetails(previous: QueueView, view: QueueView): QueueView {
     const { lists, details } = view;
-    const activeNow = (detail: QueueDetail) =>
-      isActiveJob(newestSnapshot(findJob(lists, detail.id), detail.job).status);
-    // A History-row detail is always inline (never also on top).
-    const topEligible = (detail: QueueDetail) => activeNow(detail) && !inHistory(lists, detail.id);
+    const activeNow = (detail: QueueDetail, among: QueueLists = lists) =>
+      isActiveJob(newestSnapshot(findJob(among, detail.id), detail.job).status);
+    // The single Active/queued selection: Active by its winning snapshot and
+    // not a History-row detail (that one is always inline in History).
+    const activeSelection = (detail: QueueDetail) => activeNow(detail) && !inHistory(lists, detail.id);
     let topId = view.topId;
     if (topId != null && (!details.some((detail) => detail.id === topId) || inHistory(lists, topId))) {
       topId = null;
     }
+    // The selection that already existed before this change keeps its place
+    // unless a newly Active one (new open, or a History detail that moved to
+    // Active) arrives: that one replaces it.
+    const current = previous.details.find((detail) =>
+      activeNow(detail, previous.lists) && !inHistory(previous.lists, detail.id));
     let winner: QueueDetail | null = null;
     for (const detail of details) {
-      if (detail.id !== topId && topEligible(detail) && (winner == null || detail.slot > winner.slot)) {
+      if (detail.id !== current?.id && activeSelection(detail) && (winner == null || detail.slot > winner.slot)) {
         winner = detail;
       }
     }
+    winner ??= details.find((detail) => detail.id === current?.id && activeSelection(detail)) ?? null;
     let kept = details;
     if (winner != null) {
       const winnerId = winner.id;
-      kept = details.filter((detail) => detail.id === winnerId || !topEligible(detail));
+      kept = details.filter((detail) => detail.id === winnerId || !activeSelection(detail));
       for (const detail of details) {
         if (!kept.includes(detail)) this.slots.delete(detail.id);
       }
-      topId = winnerId;
+      // Listed in Active: it lives in its own card and leaves the upper panel
+      // alone (an open History fallback there stays). Rowless: it takes the
+      // single upper panel, as before.
+      if (!inActive(lists, winnerId)) topId = winnerId;
+      else if (topId === winnerId) topId = null;
     }
     if (topId === view.topId && kept === details) return view;
     return { ...view, details: kept, topId };

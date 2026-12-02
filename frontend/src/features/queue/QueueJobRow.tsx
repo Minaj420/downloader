@@ -10,14 +10,14 @@ interface QueueJobRowProps {
   pendingAction: QueueAction | undefined;
   error: string | undefined;
   detailOpen: boolean;
-  /** DOM id of this job's detail panel (inline or top), for aria-controls. */
+  /** DOM id of this job's detail panel (inline in its card/row, or top), for aria-controls. */
   detailId: string;
   /** History only: 1-based position in the displayed list (never a DB id). */
   ordinal?: number;
   onCancel: () => void;
   onRetry: () => void;
   onToggleDetail: () => void;
-  /** Inline detail panel (History only), rendered beneath the row summary. */
+  /** Inline detail panel (History or Active card), rendered beneath the row summary. */
   children?: ReactNode;
 }
 
