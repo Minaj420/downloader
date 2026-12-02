@@ -863,13 +863,15 @@ The Library represents downloads known to the application whether their physical
 - Plex Music
 - Plex Videos
 
-Example columns:
+Example columns (the first three are the planned list-row elements defined in the Library list row decision below):
 
 ```text
+Row number
+First added
+Source badge
 Name
 Type
 Size
-Downloaded At
 Format
 Location
 Path
@@ -878,14 +880,23 @@ Path
 Example:
 
 ```text
+1.
+27.09.2026 14:20
+[YouTube]
 Led Zeppelin IV
 Album
 386 MB
-27 Sep 2026 14:31
 M4A
 Plex Music
 /media/music/Led Zeppelin/Led Zeppelin IV/
 ```
+
+**Library list row (approved user decision; planned, not implemented; same semantics as the History row in §17):** each Library list row shows its row number; it shows the first-added date and time only when that value is valid and available, and the source badge only when the source is a known host. The order is row number, first-added date and time, source badge.
+
+- **Row number:** a contiguous frontend-only number `1.`, `2.`, `3.` in the current displayed frontend order. It is recomputed after a removal and continues across `Load more`. It is never stored and is not a database identifier.
+- **First-added date and time:** the first queue addition time of the originating download job (its `created_at`, as for History in §17), in the browser's local time in the fixed format `DD.MM.YYYY HH:mm` (24-hour, no seconds). It is unaffected by Retry. The Library-added time, the completion time, the download date and any other date are never substituted; when the originating job's time is unavailable or invalid it is omitted.
+- **Source badge:** the existing icon-plus-text badge, shown only when the source hostname exactly and confidently matches a known host under the §17 rules (parsed hostname only, no guessing, no wildcard, no `Other` or generic fallback); otherwise it is omitted.
+- This decision changes no Library detail field and no other Library requirement, and records no design, API, migration or release timing.
 
 Selecting a Library item should reveal additional information such as:
 
