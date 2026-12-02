@@ -17,10 +17,12 @@ from typing import Any
 import pytest
 
 from app.services.storage_service import (
+    _MOUNTINFO_PATH,
     ClearHistoryStorageError,
     StagingRootVerificationError,
     StoragePathError,
     StorageService,
+    _parse_mountinfo,
 )
 
 LOGGER = "app.services.storage_service"
@@ -1099,6 +1101,27 @@ def _steps(path: Path) -> tuple[Any, ...]:
     return tuple(_RootStep(part) for part in path.parts)
 
 
+def _permission_denied_mount_point() -> Path | None:
+    """First host mount point this user may not lstat (e.g. a running Docker
+    container's overlay under root-only ``/var/lib/docker``), else ``None``.
+
+    Only EACCES/EPERM counts: the delete then fails closed by design with
+    ``mount_unverifiable``, which is an environment fact, not a regression.
+    Any other error is left to the test so real faults stay visible.
+    """
+    with open(_MOUNTINFO_PATH, "rb") as handle:
+        mounts = _parse_mountinfo(handle.read())
+    for mount in mounts:
+        for spelling in mount.spellings():
+            try:
+                os.lstat(spelling)
+            except PermissionError:
+                return spelling
+            except OSError:
+                continue
+    return None
+
+
 def _case_insensitive(directory: Path) -> bool:
     probe = directory / "CaseProbe"
     probe.mkdir()
@@ -1259,6 +1282,9 @@ class TestIdentityOverlap:
     reason="native mountinfo is Linux-only",
 )
 def test_linux_native_mountinfo_and_real_delete(tmp_path: Path) -> None:
+    blocked = _permission_denied_mount_point()
+    if blocked is not None:
+        pytest.skip(f"host mount point not readable by this user (fails closed): {blocked}")
     staging, library = tmp_path / "staging", tmp_path / "library"
     storage = StorageService(staging, library)
     storage.ensure_layout()
