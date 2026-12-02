@@ -7,7 +7,7 @@
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
 ## Sıradaki iş
 - M7-PlexLayout kapandı; kapsamda plansız v0.1 zorunluluğu yok. Önceki homelab Compose/Plex smoke PASS; kullanıcı Unicode düzeltmesinde otomatik testi yeterli buldu. Should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
-- M6.7: kullanıcı Compose kapak 3/3 ve Clear History 23 kayıt/Library korundu. Yerel gate 7/8 (Docker mount reddi; ilgili test konteynerde geçti). Python 3.12 konteyner gate'i 3917 geçti/2 başarısız/3 atlandı: Plex yol döngüsü düzeltildi, 3.12 doğrulaması bekliyor; sırada FFmpeg ikinci iptal gecikmesi. Should-fix: ARCH §14 eski yalnız-etiket tekrar denemesi.
+- M6.7: kullanıcı Compose kapak 3/3 ve Clear History 23 kayıt/Library korundu. Yerel gate 7/8 (Docker mount reddi; ilgili test konteynerde geçti). Önceki Python 3.12 koşusu 3917 geçti/2 başarısız/3 atlandı; Plex yol döngüsü ve FFmpeg iptal test düzeneği düzeltildi. Sırada 3.12 hedefli doğrulama, ardından tam kapanış gate'i. Should-fix: ARCH §14 eski yalnız-etiket tekrar denemesi.
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.
 - M6-Q20 kapandı: Compose seçici/Ses PASS, Shorts 4/4, 1080×1920 doğrulandı; tavan dışı yedek otomatik PASS, uygun canlı kaynak yok, kullanıcı kapanışı onayladı. Katalog eşleşmesi (§16) gerekirse önce koleksiyonlarda.

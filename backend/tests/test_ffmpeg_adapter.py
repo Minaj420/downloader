@@ -229,7 +229,7 @@ out=""
 for a in "$@"; do out="$a"; done
 printf 'partial' > "$out"
 touch {started}
-sleep 30
+exec sleep 30
 """
 
 LONG_STDERR_SCRIPT = """#!/bin/sh
