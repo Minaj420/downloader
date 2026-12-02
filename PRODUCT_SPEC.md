@@ -1222,6 +1222,9 @@ Cookie/session support for sources requiring authenticated access.
 ## Advanced Activity
 Simple/Detailed/raw-ish logging modes.
 
+## Startup sound
+A startup sound is envisioned to add character to the app; the user will design it later.
+
 ## PWA / Share Target
 Allow mobile users to use:
 
