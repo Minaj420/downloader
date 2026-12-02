@@ -29,7 +29,6 @@ import {
 } from "../features/new-download/activity";
 import { JobProgress } from "../features/new-download/JobProgress";
 import type { ItemsLoadStatus } from "../features/new-download/CollectionProgress";
-import { AUTO_PLATFORM_VALUE } from "../features/new-download/platforms";
 import {
   BEST_VIDEO_QUALITY_KEY,
   buildVideoQualityOptions,
@@ -89,7 +88,6 @@ function snapshotTime(job: Job): string {
 
 export function NewDownloadPage() {
   const [url, setUrl] = useState("");
-  const [platform, setPlatform] = useState(AUTO_PLATFORM_VALUE);
   // `quality` is the video quality row key (separate radio identity, since two
   // rows may share one variant); null for an audio variant.
   const [variantSelection, setVariantSelection] = useState<{
@@ -239,14 +237,6 @@ export function NewDownloadPage() {
   const clearRemembered = (patch: Partial<LastSelection>) =>
     setRemembered((current) => ({ ...current, value: { ...current.value, ...patch } }));
 
-  const platformHint = platform === AUTO_PLATFORM_VALUE ? null : platform;
-  // Display only (PRODUCT_SPEC §4): the detected label of the current, successful
-  // analysis of exactly this URL. Never stored, never sent as a hint.
-  const detectedPlatformLabel =
-    analyze.isSuccess && analyze.data != null &&
-    analyze.variables?.url === url.trim()
-      ? analyze.data.detected_platform_label
-      : null;
   const videoQualityOptions =
     analyze.data == null || analyze.data.content_type === "collection"
       ? []
@@ -542,8 +532,10 @@ export function NewDownloadPage() {
     );
   };
 
-  const runAnalysis = (nextUrl: string, hint: string | null) => {
-    analyze.mutate({ url: nextUrl.trim(), platform_hint: hint }, {
+  // The UI has no manual platform control: the hint is always null and the
+  // backend detects the source (PRODUCT_SPEC §4).
+  const runAnalysis = (nextUrl: string) => {
+    analyze.mutate({ url: nextUrl.trim(), platform_hint: null }, {
       // Snapshot-scoped selection: every successful analysis resets the
       // defaults and the mode so old item ids are never reused.
       onSuccess: (result) => {
@@ -563,14 +555,7 @@ export function NewDownloadPage() {
   };
 
   const handleSubmit = () => {
-    runAnalysis(url, platformHint);
-  };
-
-  const handleUseDetectedPlatform = (detected: string) => {
-    setPlatform(detected);
-    // Re-analyze the URL that produced this result, not whatever the input
-    // currently contains; the user may have edited it after analyzing.
-    runAnalysis(analyze.data?.original_url ?? url, detected);
+    runAnalysis(url);
   };
 
   const handleCreated = (created: Job) => {
@@ -894,11 +879,8 @@ export function NewDownloadPage() {
       <h1>New Download</h1>
       <AnalyzeForm
         url={url}
-        platform={platform}
         isPending={analyze.isPending}
-        detectedPlatformLabel={detectedPlatformLabel}
         onUrlChange={setUrl}
-        onPlatformChange={setPlatform}
         onSubmit={handleSubmit}
       />
 
@@ -948,7 +930,6 @@ export function NewDownloadPage() {
           onDeselectAllCollectionItems={handleDeselectAllCollectionItems}
           onSelectCollectionMode={handleSelectCollectionMode}
           onDownload={handleDownload}
-          onUseDetectedPlatform={handleUseDetectedPlatform}
         />
       )}
 

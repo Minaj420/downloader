@@ -7,7 +7,7 @@
 
 ---
 
-**v0.1 / v0.2 scope split (approved user decision; authoritative where older text below conflicts; deferred items are NOT implemented).** The v0.1 order is the active plan in ARCHITECTURE §59 (plan items 1–12): Q2, finding 3 naming/collision plus collection ceilings, Q3 Clear History, M6.5 text tags, M6.5 presentation/basic error texts/platform icons, last-selection memory, M7 opening (write check + S1), Plex Music/Videos with Library extra copy and safe delete, M6.7 track artwork embedding (user-moved after M7; §14), the v0.1 UI package (platform dropdown removal §4, YouTube Music Audio default §6, single audio source selector §8, History rows and Active/queued details §17; planned), one focused security round, final fresh gate and Compose acceptance. Deferred to **v0.2** (section where each is specified):
+**v0.1 / v0.2 scope split (approved user decision; authoritative where older text below conflicts; deferred items are NOT implemented).** The v0.1 order is the active plan in ARCHITECTURE §59 (plan items 1–12): Q2, finding 3 naming/collision plus collection ceilings, Q3 Clear History, M6.5 text tags, M6.5 presentation/basic error texts/platform icons, last-selection memory, M7 opening (write check + S1), Plex Music/Videos with Library extra copy and safe delete, M6.7 track artwork embedding (user-moved after M7; §14), the v0.1 UI package (platform dropdown removal §4 and URL select-all §4 implemented; YouTube Music Audio default §6, single audio source selector §8, History rows and Active/queued details §17; planned), one focused security round, final fresh gate and Compose acceptance. Deferred to **v0.2** (section where each is specified):
 
 - M6.6 album grouping, Various Artists and album/disc audio numbering (§13, §14); its first subset is App Library only (§13)
 - browser-local `Remember last format selection` switch (§6, §23)
@@ -124,11 +124,11 @@ Users are responsible for downloading media they are permitted to access and sav
 
 # 4. Platform Selection
 
-**Manual platform dropdown removal (approved user decision; v0.1; planned, not implemented; timing: ARCHITECTURE §59 plan item 10).** New Download removes the manual platform dropdown; the URL field and `Analyze` stay. Platform detection is automatic (the Auto Select behaviour below), and the existing Media Preview source badge (icon plus text label, see Platform icons below) stays where the detected platform is shown. Clear feedback for an invalid URL, an unsupported URL and an analysis failure stays (§5). No extra redirect or embed warning is added and no API change is requested: the backend `platform_hint` contract (ARCHITECTURE §45) is unchanged. This supersedes the UI requirements for the dropdown and for the manual-selection mismatch correction below; it does not supersede the API. Until it is implemented, the dropdown described below is the current UI.
+**Manual platform dropdown removal (approved user decision; v0.1; implemented in UI-NEW-DOWNLOAD; timing: ARCHITECTURE §59 plan item 10).** New Download removes the manual platform dropdown; the URL field and `Analyze` stay. Platform detection is automatic (the Auto Select behaviour below), and the existing Media Preview source badge (icon plus text label, see Platform icons below) stays where the detected platform is shown. Clear feedback for an invalid URL, an unsupported URL and an analysis failure stays (§5). No extra redirect or embed warning is added and no API change is requested: the backend `platform_hint` contract (ARCHITECTURE §45) is unchanged. This supersedes the UI requirements for the dropdown and for the manual-selection mismatch correction below; it does not supersede the API. The UI always sends `platform_hint: null` on an explicit `Analyze` (or analysis `Retry`) action; the dropdown, the Auto Select option label and the mismatch correction described below are no longer part of the UI. The form is laid out as URL plus `Analyze` on desktop and narrow screens.
 
-**New Download URL select-all on click (approved user decision; v0.1; planned, not implemented; timing: ARCHITECTURE §59 plan item 10).** When the New Download URL field is non-empty, a single click on the field selects the whole text, whether it is a complete link, a partial one or an invalid URL, so pasting then overwrites the old text with the newly pasted link. The click does not start an analysis; the existing `Analyze` flow (explicit action, validation and failure feedback, §5 and §7) is unchanged. No API change. Until it is implemented, the field keeps its current click behaviour.
+**New Download URL select-all on click (approved user decision; v0.1; implemented in UI-NEW-DOWNLOAD; timing: ARCHITECTURE §59 plan item 10).** When the New Download URL field is non-empty, a single click on the field selects the whole text, whether it is a complete link, a partial one or an invalid URL, so pasting then overwrites the old text with the newly pasted link. The click does not start an analysis; the existing `Analyze` flow (explicit action, validation and failure feedback, §5 and §7) is unchanged. A click, the selection or a paste alone never starts an analysis. Native URL validation and keyboard use are unchanged. No API change.
 
-Current UI (superseded by the removal above): the New Download screen includes a platform dropdown.
+Historical record (superseded by the removal above; not the current UI): the New Download screen included a platform dropdown.
 
 Default:
 
@@ -172,7 +172,7 @@ The backend should let `yt-dlp` determine the appropriate extractor.
 
 ## Manual selection
 
-UI part superseded by the planned v0.1 dropdown removal above (the `Use SoundCloud` correction example included); the backend hint behaviour stays as recorded in ARCHITECTURE §45.
+UI part superseded by the implemented v0.1 dropdown removal above (the `Use SoundCloud` correction example included); the backend hint behaviour stays as recorded in ARCHITECTURE §45.
 
 The user may explicitly select a platform.
 
@@ -189,7 +189,7 @@ Detected platform: SoundCloud
 [ Use SoundCloud ]
 ```
 
-**Auto Select display (approved; implemented in M6.5-UI-AutoPlatform).** While the selection stays Auto Select and the current URL has a successful matching analysis, the native select's selected `auto` option reads `Auto Select — <backend detected_platform_label>`; the option value and the manual options are unchanged. The label is derived from the current result only: it disappears on a changed input, a pending or a failed analysis. It never becomes a manual override (the platform hint sent with a later analysis stays absent unless the user explicitly picks a platform). This display lives in the dropdown and goes away with the planned dropdown removal above; the Media Preview source badge remains.
+**Auto Select display (approved; implemented in M6.5-UI-AutoPlatform).** While the selection stays Auto Select and the current URL has a successful matching analysis, the native select's selected `auto` option reads `Auto Select — <backend detected_platform_label>`; the option value and the manual options are unchanged. The label is derived from the current result only: it disappears on a changed input, a pending or a failed analysis. It never becomes a manual override (the platform hint sent with a later analysis stays absent unless the user explicitly picks a platform). This display lived in the dropdown and was removed with the dropdown removal above (implemented); the Media Preview source badge remains.
 
 **Platform icons (approved for v0.1, timing: ARCHITECTURE §59 plan item 5; implemented in the Media Preview badge).**
 - Source (user-approved): the 10 Simple Icons SVGs from https://simpleicons.org, copied as local frontend assets (`frontend/src/assets/platforms`; no CDN, no dependency).
@@ -278,7 +278,7 @@ Save
 Library / Device
 ```
 
-The `Select platform` step is removed by the planned v0.1 dropdown removal (§4); detection stays automatic.
+The `Select platform` step is removed by the implemented v0.1 dropdown removal (§4); detection stays automatic.
 
 **YouTube Music default mode (approved user decision; v0.1; planned, not implemented; timing: ARCHITECTURE §59 plan item 10).** For a YouTube Music source, Audio is the default when an audio choice is available. Video stays selectable where the source offers it, and video quality options are shown only when Video is chosen (for a single item this relies on the single-item Audio / Video choice below).
 
@@ -1141,7 +1141,7 @@ The v0.1 release target includes:
 - responsive web interface (basic phone usability; further mobile polish is v0.2)
 - basic mobile-friendly operation
 - Tailscale/private-network usage
-- ~~platform dropdown~~ and ~~manual platform override~~ — removed by the planned v0.1 dropdown removal (§4)
+- ~~platform dropdown~~ and ~~manual platform override~~ — removed by the implemented v0.1 dropdown removal (§4)
 - automatic platform detection (Auto Select) with the Media Preview source badge (§4)
 - URL analysis
 - yt-dlp-compatible sources
@@ -1295,7 +1295,7 @@ The terminal-like Activity view is optional supporting information, not the prim
 The product is considered functionally ready for v0.1 when a user can:
 
 1. Open Downloader from a phone or desktop browser over the private network.
-2. ~~Leave Platform set to Auto Select.~~ Rely on automatic platform detection (the manual dropdown is removed by the planned v0.1 UI package; §4).
+2. ~~Leave Platform set to Auto Select.~~ Rely on automatic platform detection (the manual dropdown is removed by the implemented v0.1 UI package item; §4).
 3. Paste a supported media URL.
 4. Analyze the URL successfully.
 5. See the detected media and source information.

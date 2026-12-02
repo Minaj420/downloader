@@ -757,28 +757,13 @@ describe("NewDownloadPage", () => {
     expect(fetchMock.mock.calls).toHaveLength(callCount);
   });
 
-  it("renders the analyze form with platform options", async () => {
+  it("renders the analyze form with only a URL field and Analyze, no platform control", async () => {
     okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
     await renderNewDownload();
 
     expect(screen.getByLabelText("URL")).toBeInTheDocument();
-    const platformSelect = screen.getByLabelText("Platform") as HTMLSelectElement;
-    expect(platformSelect.value).toBe("auto");
-    expect(platformSelect.options).toHaveLength(12);
-    expect(Array.from(platformSelect.options).map((option) => option.text)).toEqual([
-      "Auto Select",
-      "YouTube",
-      "YouTube Music",
-      "SoundCloud",
-      "Bandcamp",
-      "Vimeo",
-      "Twitch",
-      "TikTok",
-      "Instagram",
-      "X / Twitter",
-      "Reddit",
-      "Other",
-    ]);
+    expect(screen.queryByLabelText("Platform")).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Analyze" })).toBeDisabled();
     expect(await screen.findByText("Backend online")).toBeInTheDocument();
   });
@@ -983,48 +968,84 @@ describe("NewDownloadPage", () => {
     expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
   });
 
-  it("offers switching to the detected platform on mismatch", async () => {
-    const mismatchResult: NormalizedAnalysis = {
-      ...singleResult,
-      platform_hint: "soundcloud",
-      platform_mismatch: true,
-    };
-    const fetchMock = okHealthHandler(() => Promise.resolve(jsonResponse(mismatchResult)));
-    const { user } = await renderNewDownload();
-
-    await user.click(screen.getByLabelText("Platform"));
-    await user.selectOptions(screen.getByLabelText("Platform"), "soundcloud");
-    await fillAndSubmit(user, "https://www.youtube.com/watch?v=abc123");
-    await screen.findByRole("status");
-
-    expect(screen.getByRole("status")).toHaveTextContent(/detected as/);
-    // The user edits the URL before switching; the re-run must still use the
-    // URL that produced the original result.
-    await user.type(screen.getByLabelText("URL"), "-edited");
-    await user.click(screen.getByRole("button", { name: "Use YouTube" }));
-
-    const analysisCalls = fetchMock.mock.calls.filter(([url]) => url === "/api/v1/analysis");
-    const lastInit = analysisCalls[1]?.[1];
-    const lastBody = JSON.parse(String(lastInit?.body)) as AnalyzeRequest;
-    expect(lastBody.url).toBe("https://www.youtube.com/watch?v=abc123");
-    expect(lastBody.platform_hint).toBe("youtube");
-
-    // The explicit correction is a manual choice: no Auto Select label.
-    const select = screen.getByRole("combobox", { name: "Platform" }) as HTMLSelectElement;
-    await waitFor(() => expect(select.value).toBe("youtube"));
-    expect(select).toHaveDisplayValue("YouTube");
-  });
-
-  describe("Auto Select display", () => {
-    const platformSelect = () =>
-      screen.getByRole("combobox", { name: "Platform" }) as HTMLSelectElement;
+  describe("automatic platform detection", () => {
     const analysisBodies = (fetchMock: ReturnType<typeof stubFetch>) =>
       fetchMock.mock.calls
         .filter(([url]) => url === "/api/v1/analysis")
         .map(([, init]) => JSON.parse(String(init?.body)) as AnalyzeRequest);
     const soundcloudUrl = "https://soundcloud.com/artist/sets/test-album";
+    const analysisCount = (fetchMock: ReturnType<typeof stubFetch>) =>
+      analysisBodies(fetchMock).length;
 
-    it("shows the detected label for the current URL and always sends a null hint", async () => {
+    it("selects the whole non-empty URL on a single click and a paste replaces it without analyzing", async () => {
+      const fetchMock = okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
+      const { user } = await renderNewDownload();
+      const input = screen.getByLabelText<HTMLInputElement>("URL");
+
+      // Empty field: nothing to select, nothing happens.
+      await user.click(input);
+      expect(input.selectionStart).toBe(input.selectionEnd);
+
+      for (const text of [
+        "https://www.youtube.com/watch?v=abc123",
+        "https://www.youtube.com/wa",
+        "not a url",
+      ]) {
+        await user.clear(input);
+        await user.type(input, text);
+        // Move away and click once again into the filled field.
+        await user.tab();
+        await user.click(input);
+        expect(input.selectionStart).toBe(0);
+        expect(input.selectionEnd).toBe(text.length);
+      }
+
+      // Clicking the already filled, focused field selects it again.
+      await user.click(input);
+      expect(input.selectionStart).toBe(0);
+      expect(input.selectionEnd).toBe("not a url".length);
+
+      await user.paste(soundcloudUrl);
+      expect(input).toHaveValue(soundcloudUrl);
+      expect(analysisCount(fetchMock)).toBe(0);
+      expect(screen.getByRole("button", { name: "Analyze" })).toBeEnabled();
+    });
+
+    it("sends nothing before the explicit Analyze action", async () => {
+      const fetchMock = okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
+      const { user } = await renderNewDownload();
+      const input = screen.getByLabelText("URL");
+
+      await user.click(input);
+      await user.paste(singleResult.original_url);
+      await user.click(input);
+      expect(analysisCount(fetchMock)).toBe(0);
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+
+      await user.click(screen.getByRole("button", { name: "Analyze" }));
+      await screen.findByText("Test Video");
+      expect(analysisBodies(fetchMock)).toEqual<AnalyzeRequest[]>([
+        { url: singleResult.original_url, platform_hint: null },
+      ]);
+    });
+
+    it("has no mismatch correction even when the backend reports one", async () => {
+      okHealthHandler(() =>
+        Promise.resolve(
+          jsonResponse({ ...singleResult, platform_hint: "soundcloud", platform_mismatch: true }),
+        ),
+      );
+      const { user } = await renderNewDownload();
+
+      await fillAndSubmit(user, singleResult.original_url);
+      await screen.findByText("Test Video");
+
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^Use / })).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Platform")).not.toBeInTheDocument();
+    });
+
+    it("sends a null hint for consecutive different sources and shows the matching badge", async () => {
       let call = 0;
       const fetchMock = okHealthHandler(() =>
         Promise.resolve(
@@ -1037,23 +1058,17 @@ describe("NewDownloadPage", () => {
       );
       const { user } = await renderNewDownload();
 
-      expect(platformSelect()).toHaveDisplayValue("Auto Select");
       await fillAndSubmit(user, singleResult.original_url);
       await screen.findByText("Test Video");
-      expect(platformSelect().value).toBe("auto");
-      expect(platformSelect()).toHaveDisplayValue("Auto Select — YouTube");
-      expect(platformSelect().selectedOptions[0].value).toBe("auto");
-      // Canonical manual options stay intact.
-      expect(Array.from(platformSelect().options).map((o) => o.text).slice(1)).toEqual([
-        "YouTube", "YouTube Music", "SoundCloud", "Bandcamp", "Vimeo", "Twitch",
-        "TikTok", "Instagram", "X / Twitter", "Reddit", "Other",
-      ]);
+      expect(screen.getByText("YouTube", { selector: ".badge-platform" })).toBeInTheDocument();
 
-      await user.clear(screen.getByLabelText("URL"));
-      await fillAndSubmit(user, soundcloudUrl);
+      await user.click(screen.getByLabelText("URL"));
+      await user.paste(soundcloudUrl);
+      await user.click(screen.getByRole("button", { name: "Analyze" }));
       await screen.findByText("Test Album");
-      expect(platformSelect().value).toBe("auto");
-      expect(platformSelect()).toHaveDisplayValue("Auto Select — SoundCloud");
+      expect(screen.getByLabelText("URL")).toHaveValue(soundcloudUrl);
+      expect(screen.getByText("SoundCloud", { selector: ".badge-platform" })).toBeInTheDocument();
+      expect(screen.queryByText("YouTube", { selector: ".badge-platform" })).not.toBeInTheDocument();
 
       expect(analysisBodies(fetchMock)).toEqual<AnalyzeRequest[]>([
         { url: singleResult.original_url, platform_hint: null },
@@ -1061,76 +1076,22 @@ describe("NewDownloadPage", () => {
       ]);
     });
 
-    it("drops the detected label when the input changes", async () => {
-      okHealthHandler(() => Promise.resolve(jsonResponse(singleResult)));
-      const { user } = await renderNewDownload();
-
-      await fillAndSubmit(user, singleResult.original_url);
-      await screen.findByText("Test Video");
-      expect(platformSelect()).toHaveDisplayValue("Auto Select — YouTube");
-
-      await user.type(screen.getByLabelText("URL"), "x");
-      expect(platformSelect()).toHaveDisplayValue("Auto Select");
-      expect(platformSelect().value).toBe("auto");
-
-      // Restoring the analyzed URL matches the current result again.
-      await user.type(screen.getByLabelText("URL"), "{Backspace}");
-      expect(platformSelect()).toHaveDisplayValue("Auto Select — YouTube");
-    });
-
-    it("shows no detected label while pending or after a failed analysis", async () => {
-      const pending = deferred<Response>();
-      let call = 0;
-      okHealthHandler(() => {
-        call += 1;
-        if (call === 1) return Promise.resolve(jsonResponse(singleResult));
-        if (call === 2) return pending.promise;
-        return Promise.resolve(
+    it("keeps a failed analysis visible with its message and a null hint", async () => {
+      const fetchMock = okHealthHandler(() =>
+        Promise.resolve(
           jsonResponse(
             { error: { code: "unsupported_url", message: "Not supported.", retryable: false, analysis_id: null } },
             422,
           ),
-        );
-      });
-      const { user } = await renderNewDownload();
-
-      await fillAndSubmit(user, singleResult.original_url);
-      await screen.findByText("Test Video");
-      expect(platformSelect()).toHaveDisplayValue("Auto Select — YouTube");
-
-      // Resubmit the exact same URL while the detected label is shown.
-      await user.click(screen.getByRole("button", { name: "Analyze" }));
-      expect(screen.getByRole("button", { name: "Analyzing…" })).toBeDisabled();
-      expect(screen.getByLabelText("URL")).toHaveValue(singleResult.original_url);
-      expect(platformSelect()).toHaveDisplayValue("Auto Select");
-      expect(platformSelect().value).toBe("auto");
-
-      await act(async () => pending.resolve(
-        jsonResponse(
-          { error: { code: "unsupported_url", message: "Not supported.", retryable: false, analysis_id: null } },
-          422,
         ),
-      ));
-      await screen.findByRole("alert");
-      expect(platformSelect()).toHaveDisplayValue("Auto Select");
-      expect(platformSelect().value).toBe("auto");
-    });
-
-    it("keeps an explicit manual platform manual and sends its hint", async () => {
-      const fetchMock = okHealthHandler(() =>
-        Promise.resolve(jsonResponse({ ...singleResult, platform_hint: "youtube" })),
       );
       const { user } = await renderNewDownload();
 
-      await user.selectOptions(platformSelect(), "youtube");
-      await fillAndSubmit(user, singleResult.original_url);
-      await screen.findByText("Test Video");
-
-      expect(platformSelect().value).toBe("youtube");
-      expect(platformSelect()).toHaveDisplayValue("YouTube");
-      expect(platformSelect().options[0].text).toBe("Auto Select");
+      await fillAndSubmit(user, "https://example.com/nope");
+      expect(await screen.findByRole("alert")).toHaveTextContent("Not supported.");
+      expect(screen.getByLabelText("URL")).toHaveValue("https://example.com/nope");
       expect(analysisBodies(fetchMock)).toEqual<AnalyzeRequest[]>([
-        { url: singleResult.original_url, platform_hint: "youtube" },
+        { url: "https://example.com/nope", platform_hint: null },
       ]);
     });
   });

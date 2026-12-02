@@ -7,7 +7,7 @@ import type {
   OutputProfile,
 } from "../../api/jobs";
 import { formatDuration } from "./format";
-import { platformIconUrl, platformLabel } from "./platforms";
+import { platformIconUrl } from "./platforms";
 import { CollectionSelection } from "./CollectionSelection";
 import { OutputProfileSelect } from "./OutputProfileSelect";
 import { fileSizeLabel, type VideoQualityOption } from "./videoQuality";
@@ -64,7 +64,6 @@ interface AnalysisResultProps {
   groupAlbumFolder: boolean;
   onToggleGroupAlbumFolder: (checked: boolean) => void;
   onDownload: () => void;
-  onUseDetectedPlatform: (platform: string) => void;
 }
 
 const sizeLabel = fileSizeLabel;
@@ -107,8 +106,7 @@ export function AnalysisResult({
   groupAlbumFolder,
   onToggleGroupAlbumFolder,
   onDownload,
-  onUseDetectedPlatform,
-}:AnalysisResultProps) {
+}: AnalysisResultProps) {
   const duration = formatDuration(result.duration_seconds);
   const platformIcon = platformIconUrl(result.detected_platform);
   const audioFormats = result.formats.filter((format) => format.kind === "audio_only");
@@ -125,22 +123,6 @@ export function AnalysisResult({
 
   return (
     <article className="analysis-result" aria-label="Analysis result">
-      {result.platform_mismatch && result.platform_hint && (
-        <div className="platform-mismatch" role="status">
-          <p>
-            Selected platform is <strong>{platformLabel(result.platform_hint)}</strong>, but this
-            URL was detected as <strong>{result.detected_platform_label}</strong>.
-          </p>
-          <button
-            type="button"
-            className="button-secondary"
-            onClick={() => onUseDetectedPlatform(result.detected_platform)}
-          >
-            Use {result.detected_platform_label}
-          </button>
-        </div>
-      )}
-
       {/* Panel grammar (UI_DIRECTION §4): the New Download flow is genuinely
           sequential, so the analysis result continues the numbered plates
           from the Add Media form (01 → 02 → 03). Everything shown is taken

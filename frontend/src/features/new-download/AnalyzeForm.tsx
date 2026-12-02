@@ -1,28 +1,11 @@
-import {
-  AUTO_PLATFORM_VALUE,
-  PLATFORM_OPTIONS,
-} from "./platforms";
-
 interface AnalyzeFormProps {
   url: string;
-  platform: string;
   isPending: boolean;
-  /** Backend label of the current successful analysis; null when not applicable. */
-  detectedPlatformLabel?: string | null;
   onUrlChange: (url: string) => void;
-  onPlatformChange: (platform: string) => void;
   onSubmit: () => void;
 }
 
-export function AnalyzeForm({
-  url,
-  platform,
-  isPending,
-  detectedPlatformLabel = null,
-  onUrlChange,
-  onPlatformChange,
-  onSubmit,
-}: AnalyzeFormProps) {
+export function AnalyzeForm({ url, isPending, onUrlChange, onSubmit }: AnalyzeFormProps) {
   return (
     <form
       className="analyze-form"
@@ -39,31 +22,12 @@ export function AnalyzeForm({
         <div className="analyze-form-heading">
           <h2 id="add-media-heading">Add Media</h2>
           <p className="analyze-form-subtitle">
-            Pick a platform or leave Auto Select, paste a URL, and analyze it to
-            see the formats the source actually offers.
+            Paste a URL and analyze it to see the formats the source actually
+            offers.
           </p>
         </div>
       </header>
       <div className="analyze-form-controls">
-        <div className="field">
-          <label htmlFor="platform">Platform</label>
-          <select
-            id="platform"
-            value={platform}
-            onChange={(event) => onPlatformChange(event.target.value)}
-          >
-            <option value={AUTO_PLATFORM_VALUE}>
-              {platform === AUTO_PLATFORM_VALUE && detectedPlatformLabel
-                ? `Auto Select — ${detectedPlatformLabel}`
-                : "Auto Select"}
-            </option>
-            {PLATFORM_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </div>
         <div className="field">
           <label htmlFor="url">URL</label>
           <input
@@ -75,6 +39,13 @@ export function AnalyzeForm({
             placeholder="https://…"
             value={url}
             onChange={(event) => onUrlChange(event.target.value)}
+            // A click on a non-empty field selects the whole text so a pasted
+            // link replaces it. Selection only: it never starts an analysis.
+            onClick={(event) => {
+              if (event.currentTarget.value.length > 0) {
+                event.currentTarget.select();
+              }
+            }}
           />
         </div>
         <div className="form-actions">

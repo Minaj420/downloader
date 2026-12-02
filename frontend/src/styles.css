@@ -295,11 +295,11 @@ body {
   clip-path: polygon(0 0, 100% 0, 100% 62%, 62% 100%, 0 100%);
 }
 
-/* Desktop: one compact workflow row — platform narrow, URL flexible,
-   Analyze action auto-sized. min-width: 0 stops long URL input overflow. */
+/* Desktop: one compact workflow row — URL flexible, Analyze action
+   auto-sized. min-width: 0 stops long URL input overflow. */
 .analyze-form-controls {
   display: grid;
-  grid-template-columns: minmax(0, 14rem) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: var(--space-3);
   align-items: end;
   padding: var(--space-4);
@@ -516,22 +516,6 @@ button:disabled {
 
 .settings-failed {
   color: var(--color-danger-text);
-}
-
-.platform-mismatch {
-  margin-bottom: var(--space-4);
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-panel);
-  border: 1px solid var(--color-warning);
-  background: color-mix(in srgb, var(--color-warning) 12%, transparent);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-3);
-}
-
-.platform-mismatch p {
-  margin: 0;
 }
 
 /* Analysis result panels (UI_DIRECTION §4): same grammar as the Add Media

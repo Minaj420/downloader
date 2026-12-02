@@ -1659,13 +1659,9 @@ This should exist even before cookie support is implemented.
 
 # 45. Platform Selection Behaviour
 
-Planned v0.1 UI change (approved; not implemented; product rule: PRODUCT_SPEC §4; timing: §59 plan item 10): the frontend removes the manual platform dropdown and its mismatch correction offer. The backend `platform_hint` contract below is unchanged; no API change is requested.
+v0.1 UI change (approved; implemented in UI-NEW-DOWNLOAD; product rule: PRODUCT_SPEC §4; timing: §59 plan item 10): the frontend removed the manual platform dropdown and its mismatch correction offer and always sends `platform_hint: null`. The backend `platform_hint` contract below is unchanged; no API change is requested. The frontend notes below that mention a dropdown option, a manual hint from the UI or the correction offer are historical backend-contract context, not current UI.
 
-Frontend default:
-
-```text
-Auto Select
-```
+Frontend behaviour: automatic detection only (no platform control).
 
 The backend accepts:
 
@@ -1681,7 +1677,7 @@ No forced extractor hint.
 
 Let yt-dlp determine the source.
 
-Display (implemented): after a successful analysis of the current URL, the `auto` option label shows `Auto Select — <detected_platform_label>`; it is derived from the current result, not stored, and the request hint stays null.
+Display (historical, removed with the dropdown): the `auto` option label used to show `Auto Select — <detected_platform_label>`. The detected platform is now shown only by the Media Preview source badge; the request hint stays null.
 
 ## Manual selection
 
@@ -2070,12 +2066,12 @@ The architectural foundation must nevertheless allow those features to be added 
 2. Finding 3: real resolution / `(2)` / `Already exists`; the same request existing means skip, never a silent overwrite. Collection quality ceiling picker 2160/1440/1080/720/480 with per-item best fallback is approved and implemented as M6-Q20 (short-edge ceiling; §19 supersede note, PRODUCT_SPEC §9).
 3. Q3 (finding 10), a separate task: bulk Clear History; preview shows only the job count (no space/byte estimate); partial failure = `N jobs could not be deleted` summary + Activity; cancelled excluded by default, `include_cancelled` option, failed staging included, Library untouched, no per-job DELETE.
 4. M6.5 text tags.
-5. M6.5 presentation UI plus basic error texts: the analysis-failure `View Activity` requirement and example button are removed (error message + Retry stay; Queue/history Activity stays). Platform icons are explicitly v0.1 here (PRODUCT_SPEC §4); source is the user-approved set of 10 Simple Icons SVGs (https://simpleicons.org) as local frontend assets; the license/trademark review is deferred by the user and not verified. The Auto Select detected-platform display (PRODUCT_SPEC §4) is implemented.
+5. M6.5 presentation UI plus basic error texts: the analysis-failure `View Activity` requirement and example button are removed (error message + Retry stay; Queue/history Activity stays). Platform icons are explicitly v0.1 here (PRODUCT_SPEC §4); source is the user-approved set of 10 Simple Icons SVGs (https://simpleicons.org) as local frontend assets; the license/trademark review is deferred by the user and not verified. The Auto Select detected-platform dropdown display (PRODUCT_SPEC §4) was implemented here and later removed with the dropdown (item 10).
 6. Remember last selection in `localStorage` (implemented in M6-LastSelection; status: STATE.md).
 7. M7 opening: storage writability check + S1 (S1 shows no result before the probe exists; not designed here).
 8. Plex Music/Videos, Library extra copy, safe Delete modal (`Also delete files` OFF by default, M7 copy selection). Real Plex Music scan with M6.5 embedded text tags plus meaningful file names; if that is insufficient, only the smallest needed directory layout is a separate task. M6.6 is not withdrawn (v0.2).
 9. M6.7 track artwork (user-approved schedule change: runs after the M7 Plex work so newly downloaded audio tracks in v0.1 carry their embedded source thumbnail; implemented for single audio downloads and audio collection children (§14); closure awaits the user's real-use Docker Compose smoke result and gates; PRODUCT_SPEC §14): a track's own source thumbnail as square crop for supported new single audio tracks and audio collection children; no reprocessing of existing Library items; no general playlist thumbnail; missing or broken artwork never blocks the download; WAV, Original WebM fallback, video and other unsupported containers stay excluded; the existing tag/artwork failure policy is unchanged. Embedding a track thumbnail does not depend on M6.6 album grouping. Album-wide `cover.jpg` selection stays an open follow-up, conditional on an album folder under the existing rules; it is not an acceptance requirement and its timing is not decided. Remove/replace (M6.8) stays future.
-10. v0.1 UI package (approved user decisions; planned, not implemented; runs after M7 and M6.7, before the security round). Rules are authoritative in PRODUCT_SPEC (sections below) and are not repeated here: manual platform dropdown removal (§4; no API change, §45 here), New Download URL select-all on click (§4), YouTube Music Audio default (§6; depends on the single-item Audio / Video choice, §6, for conditional video quality visibility, no separate timetable), single audio source selector (§8), History row source badge and completion date (§17), Active/queued details in their own card (§17; this supersedes the implemented single top slot for Active details in the Q1 rule (6) record below while the job's card is present; the missing-History-row fallback and Retry transitions stay, and priority when both coexist is open), Activity metadata/cover-art progress labels (§18).
+10. v0.1 UI package (approved user decisions; runs after M7 and M6.7, before the security round; the first two items below are implemented in UI-NEW-DOWNLOAD, the remaining ones are planned, not implemented). Rules are authoritative in PRODUCT_SPEC (sections below) and are not repeated here: manual platform dropdown removal (§4; implemented; no API change, §45 here), New Download URL select-all on click (§4; implemented), YouTube Music Audio default (§6; depends on the single-item Audio / Video choice, §6, for conditional video quality visibility, no separate timetable), single audio source selector (§8), History row source badge and completion date (§17), Active/queued details in their own card (§17; this supersedes the implemented single top slot for Active details in the Q1 rule (6) record below while the job's card is present; the missing-History-row fallback and Retry transitions stay, and priority when both coexist is open), Activity metadata/cover-art progress labels (§18).
 11. One focused security round (see Release Security Hardening below).
 12. Final fresh full gate and batched Compose acceptance.
 

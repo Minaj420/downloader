@@ -9,14 +9,13 @@ import xIcon from "../../assets/platforms/x.svg";
 import youtubeIcon from "../../assets/platforms/youtube.svg";
 import youtubeMusicIcon from "../../assets/platforms/youtubemusic.svg";
 
-export interface PlatformOption {
+interface PlatformOption {
   value: string;
   label: string;
 }
 
-export const AUTO_PLATFORM_VALUE = "auto";
-
-export const PLATFORM_OPTIONS: readonly PlatformOption[] = [
+// Canonical platform labels; consumed through `platformLabel` only.
+const PLATFORM_OPTIONS: readonly PlatformOption[] = [
   { value: "youtube", label: "YouTube" },
   { value: "youtube_music", label: "YouTube Music" },
   { value: "soundcloud", label: "SoundCloud" },
