@@ -525,6 +525,46 @@ class TestJobExecution:
             assert final["final_path"] == "audio/Test Video.mp4"
             assert (settings.library_dir / "audio" / "Test Video.mp4").is_file()
 
+    def test_audio_best_job_downloads_exact_stored_stream(
+        self, app_factory: Any, monkeypatch: pytest.MonkeyPatch, settings: Settings
+    ) -> None:
+        """``audio-best`` is an ordinary stored variant: create validates it
+        with the audio profile set and the runner downloads its exact raw
+        stream (the extractor's last audio, not the highest bitrate)."""
+        selectors: list[str] = []
+        real_download = YtDlpDownloader.download
+
+        async def recording_download(downloader: YtDlpDownloader, **kwargs: Any) -> Any:
+            selectors.append(kwargs["format_selector"])
+            return await real_download(downloader, **kwargs)
+
+        monkeypatch.setattr(YtDlpDownloader, "download", recording_download)
+        binaries = app_factory.binaries
+        with app_factory(
+            yt_dlp=fake_ytdlp_ok(binaries), ffmpeg=str(binaries / "ffmpeg-missing")
+        ) as client:
+            analysis = create_analysis(client)
+            best = analysis["formats"][-1]
+            assert (best["variant_id"], best["format_id"]) == ("audio-best", "599")
+            # A video output profile stays rejected for the audio clone.
+            rejected = client.post("/api/v1/jobs", json={
+                "analysis_id": analysis["analysis_id"], "variant_id": "audio-best",
+                "output_profile": "mp4", "destination": "app_library",
+            })
+            assert rejected.status_code == 422
+            assert rejected.json()["error"]["code"] == "invalid_profile"
+            assert _row_count(settings, "download_jobs") == 0
+
+            response = create_job(client, analysis, variant_id="audio-best")
+            assert response.status_code == 200
+            job = response.json()
+            assert job["variant_id"] == "audio-best"
+            final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+            assert final["status"] == "completed", final
+            assert final["variant_id"] == "audio-best"
+            assert final["final_path"] == "audio/Test Video.mp4"
+            assert selectors == ["599"]
+
     def test_audio_collision_variant_ids_resolve_to_their_raw_formats(
         self, app_factory: Any
     ) -> None:
@@ -556,7 +596,10 @@ class TestJobExecution:
             analyzer_result=two_containers,
         ) as client:
             analysis = create_analysis(client)
-            variants = analysis["formats"]
+            # The reserved automatic clone of the last stream comes last.
+            assert analysis["formats"][-1]["variant_id"] == "audio-best"
+            assert analysis["formats"][-1]["format_id"] == "620"
+            variants = analysis["formats"][:-1]
             assert len(variants) == 2
             ids = [variant["variant_id"] for variant in variants]
             assert len(set(ids)) == 2
@@ -610,14 +653,15 @@ class TestJobExecution:
             analyzer_result=two_containers,
         ) as client:
             analysis = create_analysis(client)
-            variants = analysis["formats"]
+            assert analysis["formats"][-1]["variant_id"] == "audio-best"
+            variants = analysis["formats"][:-1]
             ids = [variant["variant_id"] for variant in variants]
             assert len(ids) == len(set(ids)) == 2
             assert all(len(variant_id) <= 128 for variant_id in ids)
 
             # Deterministic: re-analyzing the same source yields identical ids.
             repeat = create_analysis(client)
-            assert [v["variant_id"] for v in repeat["formats"]] == ids
+            assert [v["variant_id"] for v in repeat["formats"]] == [*ids, "audio-best"]
 
             by_raw = {v["format_id"]: v["variant_id"] for v in variants}
             assert by_raw["web-1"].startswith("audio-alt-webm-")
@@ -674,7 +718,9 @@ class TestJobExecution:
             analyzer_result=single_long_codec,
         ) as client:
             analysis = create_analysis(client)
-            by_raw = {f["format_id"]: f for f in analysis["formats"]}
+            assert analysis["formats"][-1]["variant_id"] == "audio-best"
+            assert analysis["formats"][-1]["format_id"] == "140"
+            by_raw = {f["format_id"]: f for f in analysis["formats"][:-1]}
             assert set(by_raw) == {"900", "140"}
 
             bounded_id = by_raw["900"]["variant_id"]

@@ -103,7 +103,17 @@ class TestAnalyzeEndpoint:
             "audio-aac-128",
             "audio-opus-96",
             "audio-aac-m4a",
+            # Reserved automatic audio choice, always last: a full clone of
+            # the extractor's most preferred (last) audio-only stream, even
+            # without a known bitrate.
+            "audio-best",
         ]
+        assert formats["audio-best"] == {
+            **formats["audio-aac-m4a"],
+            "variant_id": "audio-best",
+            "label": "Best Available",
+        }
+        assert formats["audio-best"]["format_id"] == "599"
         assert formats["video-best"]["kind"] == "video_only"
         assert formats["video-best"]["label"] == "Best Available (1080p)"
         assert formats["video-best"]["format_id"] == "137"
@@ -118,6 +128,9 @@ class TestAnalyzeEndpoint:
         status, error_code = _fetch_session_row(db_path, body["analysis_id"])
         assert status == "completed"
         assert error_code is None
+        # The stored snapshot serializes the same list, clone included.
+        stored = json.loads(_fetch_normalized_json(db_path, body["analysis_id"]))
+        assert stored["formats"] == body["formats"]
 
     def test_get_returns_persisted_result(
         self, client: TestClient, analyzer: FakeAnalyzer

@@ -39,6 +39,11 @@ PREVIEW_ITEM_LIMIT = 25
 
 BEST_VIDEO_VARIANT_ID = "video-best"
 BEST_VIDEO_LABEL = "Best Available"
+# Reserved automatic single-audio choice (PRODUCT_SPEC §8, ARCHITECTURE §10).
+# Base audio ids always carry a second ``-`` segment, so no source stream can
+# produce it.
+BEST_AUDIO_VARIANT_ID = "audio-best"
+BEST_AUDIO_LABEL = "Best Available"
 
 _RESOLUTION_WIDTH_X_HEIGHT = re.compile(r"^(\d+)\s*x\s*(\d+)$")
 _RESOLUTION_HEIGHT_P = re.compile(r"^(\d+)\s*p$")
@@ -686,6 +691,47 @@ def normalize_formats(raw_formats: object) -> list[NormalizedFormat]:
     return _deduplicate(parsed)
 
 
+def best_audio_format(raw_formats: object) -> NormalizedFormat | None:
+    """``audio-best`` clone of the most preferred real audio-only stream.
+
+    Uses the same ordered filter as collection children
+    (``normalize_source_formats``: DRM, mhtml and invalid streams excluded):
+    yt-dlp orders formats worst-to-best, so the last audio-only stream is the
+    extractor's preferred one. Every field of that stream is kept (raw
+    ``format_id`` included); only the public id and label change. Codec,
+    bitrate and the manual-list deduplication never decide it. ``None`` when
+    the source has no usable audio-only stream.
+    """
+    best = next(
+        (
+            fmt
+            for fmt in reversed(normalize_source_formats(raw_formats))
+            if fmt.kind is MediaFormatKind.AUDIO_ONLY
+        ),
+        None,
+    )
+    if best is None:
+        return None
+    return best.model_copy(
+        update={"variant_id": BEST_AUDIO_VARIANT_ID, "label": BEST_AUDIO_LABEL}
+    )
+
+
+def normalize_single_formats(raw_formats: object) -> list[NormalizedFormat]:
+    """Single-item snapshot formats: the public list plus ``audio-best`` last.
+
+    The clone is appended at the end so first-format consumers (the runner's
+    video companion, the UI default kind) keep their existing result.
+    """
+    formats = normalize_formats(raw_formats)
+    best_audio = best_audio_format(raw_formats)
+    if best_audio is None:
+        return formats
+    result = [*formats, best_audio]
+    _ensure_unique_variant_ids(result)
+    return result
+
+
 def _collection_item_url(entry: dict[str, Any]) -> str | None:
     # Do not synthesize URLs from source IDs, relative paths or extractor keys.
     for key in ("webpage_url", "url"):
@@ -931,7 +977,7 @@ def build_normalized_analysis(
         duration_seconds=_optional_number(raw_info.get("duration")),
         thumbnail_url=_first_thumbnail(raw_info),
         content_type="collection" if is_collection else "single",
-        formats=[] if is_collection else normalize_formats(raw_info.get("formats")),
+        formats=[] if is_collection else normalize_single_formats(raw_info.get("formats")),
         collection=(
             normalize_collection(raw_info, analysis_id=analysis_id) if is_collection else None
         ),

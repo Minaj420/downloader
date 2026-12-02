@@ -320,6 +320,16 @@ async function chooseMode(user: ReturnType<typeof userEvent.setup>, name: "Audio
   await user.click(modeRadio(name));
 }
 
+// Single Audio source selector: compact summary plus a collapsed disclosure.
+const audioSource = () => screen.getByRole("group", { name: "Audio source" });
+const audioSourceToggle = () =>
+  within(audioSource()).getByRole("button", { name: /Change source|Hide sources/ });
+async function openAudioSources(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(within(audioSource()).getByRole("button", { name: "Change source" }));
+}
+const audioCodecRadio = (codec: string, name: RegExp) =>
+  within(within(audioSource()).getByRole("group", { name: codec })).getByRole("radio", { name });
+
 // Last selection lives in jsdom localStorage: isolate every test, and make
 // the "reset on a new analysis" tests independent of persistence by refusing
 // writes (the live reset logic is then the only thing under test).
@@ -807,7 +817,7 @@ describe("NewDownloadPage", () => {
     // Only the selected kind's sources are shown: Video by default here.
     expect(screen.queryByText(/~160 kbps/)).not.toBeInTheDocument();
     await chooseMode(user, "Audio");
-    expect(screen.getByText(/~160 kbps/)).toBeInTheDocument();
+    expect(audioSource()).toHaveTextContent("Opus · ~160 kbps");
     expect(screen.queryByText("Best Available")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
   });
@@ -903,7 +913,7 @@ describe("NewDownloadPage", () => {
       within(selection).getByRole("heading", { name: "Video formats" }),
     ).toBeInTheDocument();
     expect(
-      within(selection).queryByRole("heading", { name: "Audio formats" }),
+      within(selection).queryByRole("heading", { name: "Audio source" }),
     ).not.toBeInTheDocument();
     expect(within(selection).getByRole("group", { name: "Save to" })).toBeInTheDocument();
 
@@ -1209,7 +1219,7 @@ describe("NewDownloadPage", () => {
   });
 
   describe("Plex destinations", () => {
-    const AUDIO_NAME = "WEBM · opus · ~160 kbps · 3.9 MiB";
+    const AUDIO_SUMMARY = "Opus · ~160 kbps";
 
     function settingsFor(music: boolean, video: boolean) {
       return {
@@ -1264,7 +1274,7 @@ describe("NewDownloadPage", () => {
       expect(radio("Plex Videos")).toHaveAccessibleDescription("Video only");
 
       await chooseMode(user, "Audio");
-      expect(screen.getByRole("radio", { name: AUDIO_NAME })).toBeChecked();
+      expect(audioSource()).toHaveTextContent(AUDIO_SUMMARY);
       expect(radio("Plex Music")).toBeEnabled();
       expect(radio("Plex Videos")).toBeDisabled();
       await user.click(radio("Plex Music"));
@@ -1667,9 +1677,7 @@ describe("NewDownloadPage", () => {
       await user.click(quality("Up to 720p"));
       await chooseMode(user, "Audio");
       expect(screen.queryByRole("group", { name: "Video formats" })).not.toBeInTheDocument();
-      expect(
-        within(screen.getByRole("group", { name: "Audio formats" })).getByRole("radio", { name: /opus/i }),
-      ).toBeChecked();
+      expect(audioSource()).toHaveTextContent("Opus · ~160 kbps");
       expect(screen.queryByText(/^Source \d/)).not.toBeInTheDocument();
       await chooseMode(user, "Video");
       // The old live 720p choice never returns: back at Best Available.
@@ -1694,11 +1702,13 @@ describe("NewDownloadPage", () => {
 
     await analyzeSingleResult(user);
     await chooseMode(user, "Audio");
-    const audioVariant = within(
-      screen.getByRole("group", { name: "Audio formats" }),
-    ).getByRole("radio", { name: /opus/i });
-    // The first available audio source is selected by the mode switch.
+    await openAudioSources(user);
+    const audioVariant = audioCodecRadio("Opus", /160 kbps/);
+    // A snapshot without `audio-best` defaults to its first listed source,
+    // a concrete source labelled Manual, never automatic.
     expect(audioVariant).toBeChecked();
+    expect(audioSourceToggle()).toHaveAccessibleDescription("Manual: Opus · ~160 kbps");
+    expect(within(audioSource()).queryByRole("radio", { name: /Automatic/ })).not.toBeInTheDocument();
     await user.click(audioVariant);
     expect(audioVariant).toBeChecked();
     await user.click(screen.getByRole("button", { name: "Download" }));
@@ -1745,7 +1755,7 @@ describe("NewDownloadPage", () => {
       ).toBeTruthy();
 
       await chooseMode(user, "Audio");
-      expect(sourceRadio("Audio formats", /opus/i)).toBeChecked();
+      expect(audioSource()).toHaveTextContent("Opus · ~160 kbps");
       expect(outputLabels()).toEqual([
         "Original / Best Available",
         "MP3",
@@ -2155,7 +2165,8 @@ describe("NewDownloadPage", () => {
       const user = await open();
       // A mode switch and an audio source choice store nothing (no mode field).
       await chooseMode(user, "Audio");
-      await user.click(within(screen.getByRole("group", { name: "Audio formats" })).getByRole("radio", { name: /opus/i }));
+      await openAudioSources(user);
+      await user.click(audioCodecRadio("Opus", /160 kbps/));
       expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();
       await user.click(output("MP3"));
       const raw = window.localStorage.getItem(STORAGE_KEY) ?? "";
@@ -2175,9 +2186,8 @@ describe("NewDownloadPage", () => {
       await open();
       expect(setItem).not.toHaveBeenCalled();
       // Audio-first sources keep their audio default; no video row is forced.
-      expect(
-        within(screen.getByRole("group", { name: "Audio formats" })).getByRole("radio", { name: /opus/i }),
-      ).toBeChecked();
+      expect(audioSource()).toHaveTextContent("Opus · ~160 kbps");
+      expect(screen.queryByRole("group", { name: "Video formats" })).not.toBeInTheDocument();
     });
 
     it.each([
@@ -2260,7 +2270,7 @@ describe("NewDownloadPage", () => {
     const download = () => screen.getByRole("button", { name: "Download" });
     const noSources = () => {
       expect(screen.queryByRole("group", { name: "Video formats" })).not.toBeInTheDocument();
-      expect(screen.queryByRole("group", { name: "Audio formats" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Audio source" })).not.toBeInTheDocument();
     };
 
     it("starts a mixed video-first source in Video and shows only the video sources", async () => {
@@ -2268,7 +2278,7 @@ describe("NewDownloadPage", () => {
       expect(modeRadio("Video")).toBeChecked();
       expect(modeRadio("Audio")).not.toBeChecked();
       expect(screen.getByRole("group", { name: "Video formats" })).toBeInTheDocument();
-      expect(screen.queryByRole("group", { name: "Audio formats" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Audio source" })).not.toBeInTheDocument();
       expect(screen.queryByRole("group", { name: "Video quality" })).not.toBeInTheDocument();
       await user.click(download());
       await screen.findByText("Queued");
@@ -2289,7 +2299,7 @@ describe("NewDownloadPage", () => {
       };
       const { fetchMock, user } = await open(audioFirst);
       expect(modeRadio("Audio")).toBeChecked();
-      expect(screen.getByRole("group", { name: "Audio formats" })).toBeInTheDocument();
+      expect(screen.getByRole("group", { name: "Audio source" })).toBeInTheDocument();
       expect(screen.queryByRole("group", { name: "Video formats" })).not.toBeInTheDocument();
       await user.click(output("MP3"));
       await user.click(download());
@@ -2329,10 +2339,21 @@ describe("NewDownloadPage", () => {
     });
 
     it("preselects Audio for a YouTube Music single and posts the audio variant", async () => {
-      const { fetchMock, user } = await open(ytMusic());
+      const result = ytMusic();
+      const fetchMock = flow(result);
+      const { user } = await renderNewDownload();
+      // The real Music URL is analyzed with no platform hint; the backend
+      // detection is the only signal.
+      await fillAndSubmit(user, result.original_url);
+      await screen.findByText(result.title ?? "Test Video");
+      const analyzeCall = fetchMock.mock.calls.find(([url]) => url === "/api/v1/analysis");
+      expect(JSON.parse(String(analyzeCall?.[1]?.body))).toEqual({
+        url: "https://music.youtube.com/watch?v=abc123",
+        platform_hint: null,
+      });
       expect(modeRadio("Audio")).toBeChecked();
       expect(modeRadio("Video")).toBeEnabled();
-      expect(screen.getByRole("group", { name: "Audio formats" })).toBeInTheDocument();
+      expect(screen.getByRole("group", { name: "Audio source" })).toBeInTheDocument();
       expect(screen.queryByRole("group", { name: "Video formats" })).not.toBeInTheDocument();
       expect(download()).toBeEnabled();
       await user.click(download());
@@ -2351,7 +2372,7 @@ describe("NewDownloadPage", () => {
       const { fetchMock, user } = await open(ytMusic());
       await chooseMode(user, "Video");
       expect(modeRadio("Video")).toBeChecked();
-      expect(screen.queryByRole("group", { name: "Audio formats" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Audio source" })).not.toBeInTheDocument();
       const video = within(screen.getByRole("group", { name: "Video formats" }));
       expect(video.getByRole("radio", { name: "Best Available" })).toBeChecked();
       await user.click(video.getByRole("radio", { name: "Up to 720p" }));
@@ -2483,6 +2504,191 @@ describe("NewDownloadPage", () => {
       expect(
         within(screen.getByRole("group", { name: "Video formats" })).getByRole("radio", { name: "Best Available" }),
       ).toBeChecked();
+    });
+  });
+
+  describe("single audio source selector", () => {
+    const audio = (
+      variant_id: string, format_id: string, ext: string, codec: string,
+      bitrate: number | null, size: { exact?: number; approx?: number } = {},
+    ): NormalizedAnalysis["formats"][number] => ({
+      variant_id, format_id, label: null, kind: "audio_only", ext,
+      resolution_label: null, width: null, height: null, fps: null,
+      video_codec: null, audio_codec: codec, bitrate_kbps: bitrate,
+      filesize_bytes: size.exact ?? null, filesize_approx_bytes: size.approx ?? null,
+    });
+    // Modern snapshot: manual list, then the backend's `audio-best` clone of
+    // the extractor's preferred stream (here the 96 kbps Opus, not the
+    // highest bitrate).
+    const modern: NormalizedAnalysis = {
+      ...singleResult,
+      detected_platform: "youtube_music",
+      detected_platform_label: "YouTube Music",
+      formats: [
+        ...singleResult.formats.filter((format) => format.kind !== "audio_only"),
+        audio("audio-opus-160", "251", "webm", "opus", 160, { exact: 4_100_000 }),
+        audio("audio-aac-128", "140", "m4a", "aac", 128, { approx: 3_300_000 }),
+        audio("audio-opus-96", "600", "webm", "opus", 96),
+        { ...audio("audio-best", "600", "webm", "opus", 96), label: "Best Available" },
+      ],
+    };
+    function flow() {
+      stubEventSource();
+      return stubFetch((url, init) => {
+        if (url === "/api/v1/health") return Promise.resolve(jsonResponse({ status: "ok", database: "ok" }));
+        if (url === "/api/v1/analysis") return Promise.resolve(jsonResponse(modern));
+        if (url === "/api/v1/jobs" && init?.method === "POST") return Promise.resolve(jsonResponse(queuedJob));
+        return Promise.reject(new Error(`Unexpected fetch: ${url} ${init?.method ?? "GET"}`));
+      });
+    }
+    async function open() {
+      const fetchMock = flow();
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      return { fetchMock, user };
+    }
+    const postedVariants = (fetchMock: ReturnType<typeof stubFetch>) =>
+      fetchMock.mock.calls
+        .filter(([url, init]) => url === "/api/v1/jobs" && init?.method === "POST")
+        .map(([, init]) => (JSON.parse(String(init?.body)) as { variant_id: string }).variant_id);
+    const automaticRadio = () =>
+      within(audioSource()).getByRole("radio", { name: "Automatic (Best Available)" });
+    async function download(user: ReturnType<typeof userEvent.setup>) {
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+    }
+
+    it("starts collapsed on the automatic choice and posts the real audio-best id", async () => {
+      const { fetchMock, user } = await open();
+      expect(modeRadio("Audio")).toBeChecked();
+      expect(audioSourceToggle()).toHaveAttribute("aria-expanded", "false");
+      expect(audioSourceToggle()).toHaveAccessibleDescription("Automatic: Opus · ~96 kbps");
+      expect(within(audioSource()).queryAllByRole("radio")).toHaveLength(0);
+      // The output format stays a separate choice.
+      expect(screen.getByRole("radio", { name: "Original / Best Available" })).toBeChecked();
+      await download(user);
+      expect(postedVariants(fetchMock)).toEqual(["audio-best"]);
+    });
+
+    it("lists the real variants by codec with bitrate, size and secondary container; the clone stays out", async () => {
+      const { user } = await open();
+      await openAudioSources(user);
+      expect(audioSourceToggle()).toHaveAttribute("aria-expanded", "true");
+      expect(audioSourceToggle()).toHaveTextContent("Hide sources");
+      expect(automaticRadio()).toBeChecked();
+      const groups = within(audioSource()).getAllByRole("group").map((group) =>
+        within(group).getAllByRole("radio").map((radio) => radio.getAttribute("value")));
+      expect(within(audioSource()).getAllByRole("group").map((group) => group.querySelector("legend")?.textContent))
+        .toEqual(["Opus", "AAC"]);
+      expect(groups).toEqual([["audio-opus-160", "audio-opus-96"], ["audio-aac-128"]]);
+      // Exact size plain, estimated size marked with "~".
+      expect(audioCodecRadio("Opus", /^~160 kbps · \d.* MiB$/)).toHaveAccessibleDescription("WEBM");
+      expect(audioCodecRadio("AAC", /^~128 kbps · ~\d.* MiB$/)).toHaveAccessibleDescription("M4A");
+      expect(audioCodecRadio("Opus", /^~96 kbps$/)).not.toBeChecked();
+    });
+
+    it.each([
+      ["first Opus", "Opus", /^~160 kbps/, "audio-opus-160", "Manual: Opus · ~160 kbps"],
+      ["second, same codec", "Opus", /^~96 kbps/, "audio-opus-96", "Manual: Opus · ~96 kbps"],
+      ["different codec", "AAC", /^~128 kbps/, "audio-aac-128", "Manual: AAC · ~128 kbps"],
+    ])("posts a manually chosen variant (%s)", async (_name, codec, name, variant, summary) => {
+      const { fetchMock, user } = await open();
+      const setItem = vi.spyOn(Storage.prototype, "setItem");
+      setItem.mockClear();
+      await openAudioSources(user);
+      await user.click(audioCodecRadio(codec, name));
+      expect(audioCodecRadio(codec, name)).toBeChecked();
+      expect(automaticRadio()).not.toBeChecked();
+      expect(audioSourceToggle()).toHaveAccessibleDescription(summary);
+      // A source choice alone is never remembered.
+      expect(setItem).not.toHaveBeenCalled();
+      await download(user);
+      expect(postedVariants(fetchMock)).toEqual([variant]);
+    });
+
+    it("returns to the automatic choice", async () => {
+      const { fetchMock, user } = await open();
+      await openAudioSources(user);
+      await user.click(audioCodecRadio("AAC", /^~128 kbps/));
+      await user.click(automaticRadio());
+      expect(automaticRadio()).toBeChecked();
+      expect(audioSourceToggle()).toHaveAccessibleDescription("Automatic: Opus · ~96 kbps");
+      await download(user);
+      expect(postedVariants(fetchMock)).toEqual(["audio-best"]);
+    });
+
+    it("collapses and returns to automatic after an Audio / Video round trip", async () => {
+      const { fetchMock, user } = await open();
+      await openAudioSources(user);
+      await user.click(audioCodecRadio("AAC", /^~128 kbps/));
+      await chooseMode(user, "Video");
+      expect(screen.queryByRole("group", { name: "Audio source" })).not.toBeInTheDocument();
+      await chooseMode(user, "Audio");
+      expect(audioSourceToggle()).toHaveAttribute("aria-expanded", "false");
+      expect(audioSourceToggle()).toHaveAccessibleDescription("Automatic: Opus · ~96 kbps");
+      await download(user);
+      expect(postedVariants(fetchMock)).toEqual(["audio-best"]);
+    });
+
+    it("labels a legacy snapshot's chosen second source Manual and posts its real variant", async () => {
+      const legacy: NormalizedAnalysis = {
+        ...modern,
+        formats: modern.formats.filter(
+          (format) => format.variant_id !== "audio-best" && format.variant_id !== "audio-opus-96",
+        ),
+      };
+      stubEventSource();
+      const fetchMock = stubFetch((url, init) => {
+        if (url === "/api/v1/health") return Promise.resolve(jsonResponse({ status: "ok", database: "ok" }));
+        if (url === "/api/v1/analysis") return Promise.resolve(jsonResponse(legacy));
+        if (url === "/api/v1/jobs" && init?.method === "POST") return Promise.resolve(jsonResponse(queuedJob));
+        return Promise.reject(new Error(`Unexpected fetch: ${url} ${init?.method ?? "GET"}`));
+      });
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      // Fallback unchanged: the first listed source, labelled Manual.
+      expect(audioSourceToggle()).toHaveAccessibleDescription("Manual: Opus · ~160 kbps");
+      await openAudioSources(user);
+      expect(within(audioSource()).queryByRole("radio", { name: /Automatic/ })).not.toBeInTheDocument();
+      await user.click(audioCodecRadio("AAC", /^~128 kbps/));
+      await user.click(within(audioSource()).getByRole("button", { name: "Hide sources" }));
+      expect(audioSourceToggle()).toHaveAttribute("aria-expanded", "false");
+      expect(audioSourceToggle()).toHaveAccessibleDescription("Manual: AAC · ~128 kbps");
+      expect(audioSource()).not.toHaveTextContent("Automatic");
+      await download(user);
+      expect(postedVariants(fetchMock)).toEqual(["audio-aac-128"]);
+    });
+
+    it("shows an unknown codec by its own text, never an inherited object property", async () => {
+      const unknown: NormalizedAnalysis = {
+        ...modern,
+        formats: [audio("audio-constructor-64", "77", "webm", "constructor", 64)],
+      };
+      stubEventSource();
+      stubFetch((url) => {
+        if (url === "/api/v1/health") return Promise.resolve(jsonResponse({ status: "ok", database: "ok" }));
+        if (url === "/api/v1/analysis") return Promise.resolve(jsonResponse(unknown));
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+      });
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      expect(audioSourceToggle()).toHaveAccessibleDescription("Manual: CONSTRUCTOR · ~64 kbps");
+      await openAudioSources(user);
+      expect(audioCodecRadio("CONSTRUCTOR", /^~64 kbps$/)).toBeChecked();
+    });
+
+    it("collapses and returns to automatic on a new analysis, repeated id included (storage refused)", async () => {
+      refuseStorageWrites();
+      const { fetchMock, user } = await open();
+      await openAudioSources(user);
+      await user.click(audioCodecRadio("Opus", /^~160 kbps/));
+      await user.click(screen.getByRole("button", { name: "Analyze" }));
+      await waitFor(() =>
+        expect(fetchMock.mock.calls.filter(([url]) => url === "/api/v1/analysis")).toHaveLength(2));
+      await waitFor(() => expect(audioSourceToggle()).toHaveAttribute("aria-expanded", "false"));
+      expect(audioSourceToggle()).toHaveAccessibleDescription("Automatic: Opus · ~96 kbps");
+      await download(user);
+      expect(postedVariants(fetchMock)).toEqual(["audio-best"]);
     });
   });
 

@@ -1302,6 +1302,89 @@ def test_build_normalized_analysis_collection() -> None:
     assert analysis.collection.preview_items[0].position == 1
 
 
+def _single(raw_formats: object) -> list[NormalizedFormat]:
+    payload = {**single_video_payload(), "formats": raw_formats}
+    return build_normalized_analysis(
+        payload, analysis_id="a" * 32,
+        original_url="https://www.youtube.com/watch?v=abc123", platform_hint=None,
+    ).formats
+
+
+def test_single_snapshot_appends_full_audio_best_clone_of_last_audio_stream() -> None:
+    raw = single_video_payload()["formats"]
+    formats = _single(raw)
+    # The public manual list (ids, representatives, order) is unchanged.
+    assert formats[:-1] == normalize_formats(raw)
+    last_audio = [f for f in normalize_source_formats(raw) if f.kind == "audio_only"][-1]
+    # Every field of the real stream is kept; only the public id/label change.
+    assert formats[-1] == last_audio.model_copy(
+        update={"variant_id": "audio-best", "label": "Best Available"}
+    )
+    # Extractor order decides, not codec or bitrate: 599 has no bitrate.
+    assert (formats[-1].format_id, formats[-1].bitrate_kbps) == ("599", None)
+    assert [f.variant_id for f in formats].count("audio-best") == 1
+
+
+def test_audio_best_skips_drm_mhtml_and_invalid_trailing_streams() -> None:
+    # Deliberately malformed source list: a non-dict entry stays in the fixture.
+    raw: list[dict[str, Any] | str] = [
+        {"format_id": "lo", "ext": "webm", "vcodec": "none", "acodec": "opus",
+         "abr": 50.0, "filesize": 1000, "filesize_approx": True},
+        {"format_id": "hi", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+         "abr": 256.0},
+        {"format_id": "pref", "ext": "webm", "vcodec": "none", "acodec": "opus",
+         "abr": 70.0, "filesize": 2000, "tbr": float("nan")},
+        {"format_id": "drm", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+         "abr": 320.0, "has_drm": True},
+        {"format_id": "sb0", "ext": "mhtml", "vcodec": "none", "acodec": "opus"},
+        {"ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160.0},
+        {"format_id": "silent", "ext": "webm", "vcodec": "none", "acodec": "none"},
+        "garbage",
+    ]
+    best = _single(raw)[-1]
+    assert (best.variant_id, best.format_id, best.label) == ("audio-best", "pref", "Best Available")
+    assert (best.audio_codec, best.ext, best.bitrate_kbps, best.filesize_bytes) == (
+        "opus", "webm", 70.0, 2000)
+
+
+def test_audio_best_is_last_raw_stream_not_the_manual_representative() -> None:
+    # Same manual identity (webm, opus, 160): the earlier, higher-scored
+    # stream represents it in the manual list; the later distinct raw stream
+    # in yt-dlp order becomes only the audio-best clone.
+    raw: list[dict[str, Any]] = [
+        {"format_id": "hi-score", "ext": "webm", "vcodec": "none", "acodec": "opus",
+         "abr": 160.0, "tbr": 200.0},
+        {"format_id": "late", "ext": "webm", "vcodec": "none", "acodec": "opus",
+         "abr": 160.2, "tbr": 161.0},
+    ]
+    formats = _single(raw)
+    manual = formats[:-1]
+    assert [(f.variant_id, f.format_id) for f in manual] == [("audio-opus-160", "hi-score")]
+    assert "late" not in {f.format_id for f in manual}
+    assert (formats[-1].variant_id, formats[-1].format_id) == ("audio-best", "late")
+    assert formats[-1].bitrate_kbps == 160.2
+
+
+def test_no_audio_only_stream_means_no_audio_best_clone() -> None:
+    raw: list[dict[str, Any]] = [
+        {"format_id": "m", "ext": "mp4", "height": 360, "vcodec": "avc1",
+         "acodec": "mp4a.40.2"},
+        {"format_id": "v", "ext": "mp4", "height": 720, "vcodec": "avc1", "acodec": "none"},
+        {"format_id": "drm", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2",
+         "abr": 128.0, "has_drm": True},
+    ]
+    formats = _single(raw)
+    assert formats == normalize_formats(raw)
+    assert "audio-best" not in {f.variant_id for f in formats}
+    assert _single([]) == []
+
+
+def test_audio_best_stays_out_of_collection_and_source_paths() -> None:
+    raw = single_video_payload()["formats"]
+    assert "audio-best" not in {f.variant_id for f in normalize_formats(raw)}
+    assert "audio-best" not in {f.variant_id for f in normalize_source_formats(raw)}
+
+
 def test_build_normalized_analysis_carries_raw_source_id() -> None:
     analysis = build_normalized_analysis(
         single_video_payload(),

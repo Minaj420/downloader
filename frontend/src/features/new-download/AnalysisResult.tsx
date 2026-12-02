@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { NormalizedAnalysis, NormalizedFormat } from "../../api/analysis";
+import type { NormalizedAnalysis } from "../../api/analysis";
 import type {
   CollectionMode,
   JobDestination,
@@ -9,8 +9,9 @@ import type {
 import { formatDuration } from "./format";
 import { platformIconUrl } from "./platforms";
 import { CollectionSelection } from "./CollectionSelection";
+import { AudioSourceSelect } from "./AudioSourceSelect";
 import { OutputProfileSelect } from "./OutputProfileSelect";
-import { fileSizeLabel, type VideoQualityOption } from "./videoQuality";
+import type { VideoQualityOption } from "./videoQuality";
 
 /** Plex destination state computed by the page from the backend settings. */
 export interface DestinationOptionState {
@@ -40,6 +41,9 @@ interface AnalysisResultProps {
   /** Effective single-item Audio / Video mode; null for collections. */
   singleMode: OutputMediaKind | null;
   onSelectSingleMode: (mode: OutputMediaKind) => void;
+  /** Single Audio source disclosure state; collapsed by default. */
+  audioSourceExpanded: boolean;
+  onToggleAudioSource: () => void;
   /** Media kind the output choice applies to; null hides the output group. */
   outputKind: OutputMediaKind | null;
   outputProfile: OutputProfile;
@@ -69,18 +73,6 @@ interface AnalysisResultProps {
   onDownload: () => void;
 }
 
-const sizeLabel = fileSizeLabel;
-
-function audioLabel(format: NormalizedFormat): string {
-  const parts: string[] = [];
-  if (format.ext) parts.push(format.ext.toUpperCase());
-  if (format.audio_codec) parts.push(format.audio_codec);
-  if (format.bitrate_kbps != null) parts.push(`~${Math.round(format.bitrate_kbps)} kbps`);
-  const size = sizeLabel(format);
-  if (size) parts.push(size);
-  return parts.join(" · ");
-}
-
 export function AnalysisResult({
   result,
   selectedVariantId,
@@ -91,6 +83,8 @@ export function AnalysisResult({
   collectionMode,
   singleMode,
   onSelectSingleMode,
+  audioSourceExpanded,
+  onToggleAudioSource,
   outputKind,
   outputProfile,
   collectionQualityControl,
@@ -365,30 +359,14 @@ export function AnalysisResult({
               )}
 
               {singleMode === "audio" && audioFormats.length > 0 && (
-                <section
-                  className="format-group"
-                  role="group"
-                  aria-labelledby="audio-formats-heading"
-                >
-                  <h3 id="audio-formats-heading">Audio formats</h3>
-                  <ul>
-                    {audioFormats.map((format) => (
-                      <li key={format.variant_id} className="format-item">
-                        <label className="format-option">
-                          <input
-                            type="radio"
-                            name="variant"
-                            value={format.variant_id}
-                            checked={selectedVariantId === format.variant_id}
-                            disabled={selectionPending}
-                            onChange={() => onSelectVariant(format.variant_id)}
-                          />
-                          <span className="format-label">{audioLabel(format)}</span>
-                        </label>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
+                <AudioSourceSelect
+                  audioFormats={audioFormats}
+                  selectedVariantId={selectedVariantId}
+                  expanded={audioSourceExpanded}
+                  disabled={selectionPending}
+                  onToggleExpanded={onToggleAudioSource}
+                  onSelectVariant={onSelectVariant}
+                />
               )}
 
               {outputKind != null && (

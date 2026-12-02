@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiRequestError } from "../api/client";
-import { useAnalyzeUrl, type NormalizedAnalysis } from "../api/analysis";
+import { BEST_AUDIO_VARIANT_ID, useAnalyzeUrl, type NormalizedAnalysis } from "../api/analysis";
 import { getJobActivity, type ActivityEvent } from "../api/activity";
 import {
   cancelJob as cancelJobRequest,
@@ -115,6 +115,10 @@ export function NewDownloadPage() {
     analysisId: string;
     mode: OutputMediaKind;
   } | null>(null);
+  // Single Audio source disclosure, open only for the snapshot it was opened
+  // in. Collapsed again on every new analysis (same id included) and on an
+  // Audio / Video switch; never persisted.
+  const [audioSourceOpenFor, setAudioSourceOpenFor] = useState<string | null>(null);
   // Explicit non-default output choice for one analysis snapshot. It is
   // cleared (not just ignored) whenever the media kind changes or a new
   // analysis succeeds, so an old choice can never come back.
@@ -261,6 +265,15 @@ export function NewDownloadPage() {
       : buildVideoQualityOptions(analyze.data.formats);
   const firstAudioFormat =
     analyze.data?.formats.find((format) => format.kind === "audio_only") ?? null;
+  // Default audio source: the backend's real `audio-best` clone (modern
+  // snapshots); an older snapshot without it falls back to its first listed
+  // audio source (PRODUCT_SPEC §8).
+  const defaultAudioFormat =
+    analyze.data?.formats.find(
+      (format) => format.kind === "audio_only" && format.variant_id === BEST_AUDIO_VARIANT_ID,
+    ) ?? firstAudioFormat;
+  const audioSourceExpanded =
+    analyze.data != null && audioSourceOpenFor === analyze.data.analysis_id;
   const firstFormat = analyze.data?.formats[0] ?? null;
   // Single-item Audio / Video mode (PRODUCT_SPEC §6). Default: Audio for a
   // YouTube Music source (even without an audio-only stream: the empty state
@@ -307,7 +320,7 @@ export function NewDownloadPage() {
         ? variantSelection.variantId
         : singleMode === "video"
           ? (rememberedQualityOption?.variantId ?? videoQualityOptions[0]?.variantId ?? null)
-          : (firstAudioFormat?.variant_id ?? null);
+          : (defaultAudioFormat?.variant_id ?? null);
   const selectedQualityKey =
     singleMode !== "video" || selectedVariantId == null
       ? null
@@ -491,7 +504,14 @@ export function NewDownloadPage() {
       clearRemembered({ videoQuality: null });
     }
     setVariantSelection(null);
+    setAudioSourceOpenFor(null);
     setSingleModeSelection({ analysisId: result.analysis_id, mode });
+  };
+
+  const handleToggleAudioSource = () => {
+    const result = analyze.data;
+    if (result == null || analyze.isPending || createJob.isPending || createPending.current) return;
+    setAudioSourceOpenFor(audioSourceExpanded ? null : result.analysis_id);
   };
 
   const handleSelectVariant = (variantId: string) => {
@@ -617,6 +637,8 @@ export function NewDownloadPage() {
         // A single-video quality/variant choice never survives a new analysis,
         // even with a repeated analysis id: it restarts at Best Available.
         setVariantSelection(null);
+        // The audio source disclosure starts collapsed again.
+        setAudioSourceOpenFor(null);
         // Every successful analysis restarts at Original, even for a repeated
         // analysis id.
         setOutputSelection(null);
@@ -985,6 +1007,8 @@ export function NewDownloadPage() {
           collectionMode={activeCollectionSelection?.mode ?? null}
           singleMode={singleMode}
           onSelectSingleMode={handleSelectSingleMode}
+          audioSourceExpanded={audioSourceExpanded}
+          onToggleAudioSource={handleToggleAudioSource}
           outputKind={outputKind}
           outputProfile={outputProfile}
           collectionQualityControl={offersVideoCeiling ? videoCeilingControl : null}

@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.domain.actors import Actor
 from app.domain.jobs import JobError, JobErrorCode, job_error_code_retryable
-from app.integrations.ytdlp import DownloadProgress
+from app.integrations.ytdlp import DownloadProgress, YtDlpDownloader
 from app.models.jobs import DownloadJob
 from app.repositories import activity as activity_repo
 from app.repositories import jobs as job_repo
@@ -93,6 +93,34 @@ def test_failed_retry_completes_same_record_with_stored_expired_analysis(
         messages = _activity_messages(settings, job["id"])
         assert any(message.startswith("Failed:") for message in messages)
         assert messages.count("Retry queued") == 1
+
+
+def test_audio_best_retry_with_expired_snapshot_keeps_exact_stored_stream(
+    app_factory: Any, settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selectors: list[str] = []
+    real_download = YtDlpDownloader.download
+
+    async def recording_download(downloader: YtDlpDownloader, **kwargs: Any) -> Any:
+        selectors.append(kwargs["format_selector"])
+        return await real_download(downloader, **kwargs)
+
+    monkeypatch.setattr(YtDlpDownloader, "download", recording_download)
+    binaries = app_factory.binaries
+    failing = fake_ytdlp_fail(binaries, "Network error: connection reset")
+    with app_factory(yt_dlp=failing, ffmpeg=str(binaries / "ffmpeg-missing")) as client:
+        analysis = create_analysis(client)
+        job = create_job(client, analysis, variant_id="audio-best").json()
+        wait_for_job(client, job["id"], statuses={"failed"})
+        _expire_analysis(settings, analysis["analysis_id"])
+        fake_ytdlp_ok(binaries)
+        response = client.post(f"/api/v1/jobs/{job['id']}/retry")
+        assert response.status_code == 200
+        final = wait_for_job(client, job["id"], statuses={"completed", "failed"})
+        assert final["status"] == "completed", final
+        assert final["variant_id"] == "audio-best"
+        # Both attempts resolve the same stored clone to its exact raw stream.
+        assert selectors == ["599", "599"]
 
 
 def test_failed_plex_retry_keeps_library_copy_opt_in_and_writes_copy(

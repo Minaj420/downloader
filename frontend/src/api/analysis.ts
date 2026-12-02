@@ -2,6 +2,13 @@ import { useMutation } from "@tanstack/react-query";
 import { apiPost } from "./client";
 
 export type FormatKind = "video_only" | "audio_only" | "muxed";
+
+/**
+ * Reserved single-audio variant: the backend's full clone of the source's
+ * most preferred real audio-only stream, appended last to modern single
+ * snapshots (ARCHITECTURE §10). Older snapshots do not carry it.
+ */
+export const BEST_AUDIO_VARIANT_ID = "audio-best";
 export type AnalysisContentType = "single" | "collection";
 
 export interface NormalizedFormat {

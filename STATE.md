@@ -8,7 +8,7 @@
 ## Sıradaki iş
 - M7-PlexLayout kapandı; kapsamda plansız v0.1 zorunluluğu yok. Önceki homelab Compose/Plex smoke PASS; kullanıcı Unicode düzeltmesinde otomatik testi yeterli buldu. Should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
 - M6.7 kapandı: kullanıcı Compose kapak 3/3; Clear History 23 kayıt, Library korundu; plansız v0.1 zorunluluğu yok. Should-fix: ARCH §14 eski yalnız-etiket tekrar denemesi.
-- v0.1 arayüz paketi (ARCH §59.10): sırada UI-AUDIO-SOURCE, tekil indirmede kompakt ses kaynağı seçici.
+- v0.1 arayüz paketi (ARCH §59.10): UI-AUDIO-SOURCE inceleme ve hedefli kontrolleri geçti; kapanış için gerçek Docker Compose smoke bekliyor (otomatik Original, elle kaynak + MP3, Video → Audio sıfırlama).
 - Toplu Compose smoke bekliyor: menüsüz algılama, kaynak rozeti, URL seç/yapıştır, açık Analyze; YouTube Music tekil/albüm/video listesinde Audio varsayılanı, Video/kalite geçişi, yeniden analizde sıfırlama.
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.

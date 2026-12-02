@@ -42,6 +42,7 @@ from app.models.jobs import ActivityEvent, DownloadJob
 from app.models.library import LibraryItem, MediaFile
 from app.repositories import jobs as job_repo
 from app.services import job_runner
+from app.services.analysis_normalizer import build_normalized_analysis
 from app.services.job_runner import (
     _ARTWORK_FALLBACK_SAVED,
     _REMUX_FALLBACK_SAVED,
@@ -71,6 +72,7 @@ from tests.test_output_profiles import (
     single_request,
 )
 from tests.test_staged_tag_copy import tiny_flac
+from tests.yt_dlp_samples import single_video_payload
 
 TITLE = "Title"
 AUDIO = MediaFormatKind.AUDIO_ONLY
@@ -423,6 +425,46 @@ async def test_original_merge_keeps_merge_only_message_and_source_codec(
     [item] = facts.items
     assert (item.codec, item.bitrate) == ("vp9", 2800.0)
     assert item.resolution is None  # unknown measurement: no analysis-label fallback
+
+
+# --- Automatic audio-best (UI-AUDIO-SOURCE) ------------------------------------------
+
+
+def real_single_formats() -> list[NormalizedFormat]:
+    """Snapshot formats exactly as analysis builds them (clone included)."""
+    return build_normalized_analysis(
+        single_video_payload(), analysis_id="analysis",
+        original_url="https://example.com/v", platform_hint=None,
+    ).formats
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("profile, calls, item_facts", [
+    (None, ["download:599"], ("mp4", "aac", None)),
+    ("mp3", ["download:599", "convert:mp3"], ("mp3", "mp3", None)),
+])
+async def test_audio_best_downloads_its_exact_stored_stream(
+    tmp_path: Path, profile: str | None, calls: list[str],
+    item_facts: tuple[str, str, float | None],
+) -> None:
+    formats = real_single_formats()
+    assert formats[-1].variant_id == "audio-best"
+    run, facts = await execute_run(tmp_path, formats, "audio-best", profile)
+    assert facts.record.status == "completed", facts.record.error_detail
+    assert facts.record.variant_id == "audio-best"
+    # The extractor's last audio stream, not the highest listed bitrate.
+    assert run.media.calls == calls
+    [item] = facts.items
+    assert (item.format, item.codec, item.bitrate) == item_facts
+
+
+@pytest.mark.anyio
+async def test_video_companion_ignores_trailing_audio_best_clone(tmp_path: Path) -> None:
+    formats = real_single_formats()
+    run, facts = await execute_run(tmp_path, formats, "video-1080", None)
+    assert facts.record.status == "completed", facts.record.error_detail
+    # The first audio_only entry (manual opus 160) stays the companion.
+    assert run.media.calls == ["download:137", "download:251", "merge", "probe"]
 
 
 # --- Measured resolution (M6-Q finding 3a) ----------------------------------------------
