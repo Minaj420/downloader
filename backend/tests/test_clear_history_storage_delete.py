@@ -19,6 +19,7 @@ import pytest
 from app.services.storage_service import (
     ClearHistoryStorageError,
     StagingRootVerificationError,
+    StoragePathError,
     StorageService,
 )
 
@@ -488,6 +489,44 @@ class TestStaticRoots:
         before = _tree(tmp_path)
         _refuse(storage, "optional_root_unverifiable")
         assert _tree(tmp_path) == before
+
+    @staticmethod
+    def _legacy_loop_resolve(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
+        """Python < 3.13 non-strict ``resolve()``: a loop raises RuntimeError."""
+        original = Path.resolve
+
+        def resolve(self: Path, strict: bool = False) -> Path:
+            if self == target:
+                raise RuntimeError(f"Symlink loop from {str(self)!r}")
+            return original(self, strict)
+
+        monkeypatch.setattr(Path, "resolve", resolve)
+
+    def test_legacy_resolve_loop_optional_root_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        (tmp_path / "loop-a").symlink_to(tmp_path / "loop-b")
+        (tmp_path / "loop-b").symlink_to(tmp_path / "loop-a")
+        plex = tmp_path / "loop-a" / "plex"
+        self._legacy_loop_resolve(monkeypatch, plex)
+        storage = _start(tmp_path, monkeypatch, plex_music=plex)
+        assert "plex_music" not in storage._delete_roots
+        assert "app_library" in storage._delete_roots
+        before = _tree(tmp_path)
+        _refuse(storage, "optional_root_unverifiable")
+        assert _tree(tmp_path) == before
+
+    def test_legacy_resolve_loop_app_library_fails_startup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        library = tmp_path / "library"
+        storage = StorageService(tmp_path / "staging", library)
+        storage.ensure_layout()
+        self._legacy_loop_resolve(monkeypatch, library)
+        with pytest.raises(StoragePathError) as excinfo:
+            storage.initialize_delete_roots()
+        assert isinstance(excinfo.value.__cause__, RuntimeError)
+        assert storage._delete_roots == {}
 
 
 class TestMountBoundary:

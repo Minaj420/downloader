@@ -1874,7 +1874,15 @@ class StorageService:
             except StorageTargetError:
                 continue  # unconfigured optional root stays unavailable
             try:
-                resolved = root.resolve()
+                try:
+                    resolved = root.resolve()
+                except RuntimeError as exc:
+                    # Python < 3.13 non-strict resolve() reports a symlink
+                    # loop as RuntimeError; 3.13+ returns the path and the
+                    # capture walk refuses it. Same typed refusal for both.
+                    raise StoragePathError(
+                        f"storage root alias loop: {root}"
+                    ) from exc
                 fd, steps = self._capture_root_descriptor(root, resolved)
             except (StorageTargetError, StoragePathError, StorageDeleteFailedError):
                 if storage_type == MediaStorageType.APP_LIBRARY.value:
