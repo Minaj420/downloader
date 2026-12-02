@@ -1230,4 +1230,148 @@ describe("CollectionSelection", () => {
       expect(createRequests(fetchMock)).toHaveLength(1);
     });
   });
+
+  // PRODUCT_SPEC §6: a selectable YouTube Music collection starts on Audio even
+  // when its children are plain videos; the signal is the backend platform.
+  describe("YouTube Music default mode", () => {
+    const MUSIC_URL = "https://music.youtube.com/playlist?list=PLmusic";
+    const videoChildren: CollectionInfo = {
+      ...windowCollection,
+      items: windowCollection.items.map((item) => ({
+        ...item,
+        url: item.url == null ? null : item.url.replace(ALBUM_URL, "https://www.youtube.com/watch?v=vid"),
+      })),
+    };
+    const musicAnalysis: NormalizedAnalysis = {
+      ...collectionAnalysis(videoChildren, "m".repeat(32), MUSIC_URL),
+      detected_platform: "youtube_music",
+      detected_platform_label: "YouTube Music",
+      extractor: "YoutubeTab",
+    };
+    const qualityGroup = () => screen.queryByRole("group", { name: "Video quality" });
+    const outputGroup = () => screen.getByRole("group", { name: "Output format" });
+    const musicHandler = (options: CollectionFlowOptions = {}) =>
+      collectionFlowHandler({ analysis: () => Promise.resolve(jsonResponse(musicAnalysis)), ...options });
+    async function analyzeMusic(user: ReturnType<typeof userEvent.setup>) {
+      await fillAndSubmit(user, MUSIC_URL);
+      await screen.findByText("Track One");
+    }
+
+    it("starts on Audio with video-like children, keeps Video selectable and posts the real audio collection", async () => {
+      const fetchMock = musicHandler();
+      const { user } = await renderNewDownload();
+      await analyzeMusic(user);
+
+      expect(screen.getByRole("radio", { name: "Audio" })).toBeChecked();
+      expect(screen.getByRole("radio", { name: "Video" })).toBeEnabled();
+      expect(screen.getByRole("radio", { name: "Video" })).not.toBeChecked();
+      expect(qualityGroup()).not.toBeInTheDocument();
+      expect(within(outputGroup()).getAllByRole("radio")).toHaveLength(6);
+      expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
+
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+      expect(createRequests(fetchMock)).toHaveLength(1);
+      expect(createBody(createRequests(fetchMock)[0])).toEqual({
+        analysis_id: musicAnalysis.analysis_id,
+        item_ids: ["item-a", "item-c"],
+        collection_mode: "audio",
+        collection_profile: { kind: "original_best_available" },
+        output_profile: "original",
+        destination: "app_library",
+      });
+    });
+
+    it("shows and posts the collection quality only when Video is chosen", async () => {
+      const fetchMock = musicHandler();
+      const { user } = await renderNewDownload();
+      await analyzeMusic(user);
+
+      await user.click(screen.getByRole("radio", { name: "Video" }));
+      expect(qualityGroup()).toBeInTheDocument();
+      await user.click(screen.getByRole("radio", { name: "Up to 720p" }));
+      await user.click(screen.getByRole("radio", { name: "Audio" }));
+      expect(qualityGroup()).not.toBeInTheDocument();
+      await user.click(screen.getByRole("radio", { name: "Video" }));
+      // The dropped ceiling never returns on the next Video choice.
+      expect(screen.getByRole("radio", { name: "Best Available" })).toBeChecked();
+      await user.click(screen.getByRole("radio", { name: "Up to 480p" }));
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+      expect(createBody(createRequests(fetchMock)[0])).toEqual({
+        analysis_id: musicAnalysis.analysis_id,
+        item_ids: ["item-a", "item-c"],
+        collection_mode: "video",
+        collection_profile: { kind: "original_best_available", max_height: 480 },
+        output_profile: "original",
+        destination: "app_library",
+      });
+    });
+
+    it("never posts a ceiling for the default Audio even with a remembered ceiling", async () => {
+      window.localStorage.setItem(
+        "downloader.new-download.last-selection",
+        JSON.stringify({ version: 1, videoQuality: null, collectionCeiling: 720, outputProfile: null }),
+      );
+      const fetchMock = musicHandler();
+      const { user } = await renderNewDownload();
+      await analyzeMusic(user);
+      expect(qualityGroup()).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Download" }));
+      await screen.findByText("Queued");
+      expect(createBody(createRequests(fetchMock)[0])).toMatchObject({
+        collection_mode: "audio",
+        collection_profile: { kind: "original_best_available" },
+      });
+    });
+
+    it.each([
+      ["a different", "n".repeat(32)],
+      ["the same", musicAnalysis.analysis_id],
+    ])("returns to the Audio default on a new analysis with %s analysis id", async (_label, nextId) => {
+      let calls = 0;
+      musicHandler({
+        analysis: () =>
+          Promise.resolve(jsonResponse(++calls === 1 ? musicAnalysis : { ...musicAnalysis, analysis_id: nextId })),
+      });
+      const { user } = await renderNewDownload();
+      await analyzeMusic(user);
+      await user.click(screen.getByRole("radio", { name: "Video" }));
+      expect(screen.getByRole("radio", { name: "Video" })).toBeChecked();
+
+      await user.click(screen.getByRole("button", { name: "Analyze" }));
+      await waitFor(() => expect(screen.getByRole("radio", { name: "Audio" })).toBeChecked());
+      expect(screen.getByRole("radio", { name: "Video" })).not.toBeChecked();
+      expect(qualityGroup()).not.toBeInTheDocument();
+    });
+
+    it("does not preselect a mode for a non-YouTube-Music collection or a legacy YouTube Music preview", async () => {
+      collectionFlowHandler({
+        analysis: () => Promise.resolve(jsonResponse({ ...analysis, detected_platform: "youtube" })),
+      });
+      const first = await renderNewDownload();
+      await analyzeCollection(first.user);
+      expect(screen.getByRole("radio", { name: "Audio" })).not.toBeChecked();
+      expect(screen.getByRole("radio", { name: "Video" })).not.toBeChecked();
+      expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+    });
+
+    it("keeps a legacy YouTube Music preview read-only without a default mode", async () => {
+      collectionFlowHandler({
+        analysis: () =>
+          Promise.resolve(
+            jsonResponse({
+              ...collectionAnalysis(legacyCollection, "l".repeat(32), MUSIC_URL),
+              detected_platform: "youtube_music",
+              detected_platform_label: "YouTube Music",
+            }),
+          ),
+      });
+      const { user } = await renderNewDownload();
+      await fillAndSubmit(user, MUSIC_URL);
+      await screen.findByText(/This analysis predates selectable items/);
+      expect(screen.queryByRole("radio", { name: "Audio" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+    });
+  });
 });

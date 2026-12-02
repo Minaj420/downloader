@@ -313,6 +313,13 @@ async function fillAndSubmit(user: ReturnType<typeof userEvent.setup>, url: stri
   await user.click(screen.getByRole("button", { name: "Analyze" }));
 }
 
+// The visible Audio / Video mode (single and collection share the legend).
+const modeRadio = (name: "Audio" | "Video") =>
+  within(screen.getByRole("group", { name: "Audio / Video" })).getByRole("radio", { name });
+async function chooseMode(user: ReturnType<typeof userEvent.setup>, name: "Audio" | "Video") {
+  await user.click(modeRadio(name));
+}
+
 // Last selection lives in jsdom localStorage: isolate every test, and make
 // the "reset on a new analysis" tests independent of persistence by refusing
 // writes (the live reset logic is then the only thing under test).
@@ -797,7 +804,11 @@ describe("NewDownloadPage", () => {
     expect(screen.getByText("Test Channel")).toBeInTheDocument();
     expect(screen.getByText("3:25")).toBeInTheDocument();
     expect(screen.getByText("Best Available")).toBeInTheDocument();
+    // Only the selected kind's sources are shown: Video by default here.
+    expect(screen.queryByText(/~160 kbps/)).not.toBeInTheDocument();
+    await chooseMode(user, "Audio");
     expect(screen.getByText(/~160 kbps/)).toBeInTheDocument();
+    expect(screen.queryByText("Best Available")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
   });
 
@@ -879,12 +890,21 @@ describe("NewDownloadPage", () => {
     expect(within(preview).queryByRole("button")).not.toBeInTheDocument();
 
     const selection = screen.getByRole("region", { name: "Format & Destination" });
+    // The Audio / Video mode leads the panel; only the selected kind's
+    // sources follow it.
+    const modeGroup = within(selection).getByRole("group", { name: "Audio / Video" });
+    expect(
+      modeGroup.compareDocumentPosition(
+        within(selection).getByRole("heading", { name: "Video formats" }),
+      ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(within(modeGroup).getByRole("radio", { name: "Video" })).toBeChecked();
     expect(
       within(selection).getByRole("heading", { name: "Video formats" }),
     ).toBeInTheDocument();
     expect(
-      within(selection).getByRole("heading", { name: "Audio formats" }),
-    ).toBeInTheDocument();
+      within(selection).queryByRole("heading", { name: "Audio formats" }),
+    ).not.toBeInTheDocument();
     expect(within(selection).getByRole("group", { name: "Save to" })).toBeInTheDocument();
 
     // Preserved selection semantics: first format selected by default,
@@ -1104,7 +1124,8 @@ describe("NewDownloadPage", () => {
     await screen.findByText("Test Video");
 
     const selection = screen.getByRole("region", { name: "Format & Destination" });
-    const videoGroup = within(selection).getAllByRole("radio").slice(0, 3);
+    // Skip the leading Audio / Video mode radios.
+    const videoGroup = within(selection).getAllByRole("radio").slice(2, 5);
     // Best Available first, then short-edge ceilings the source supports,
     // highest to lowest; no sizes or raw label text in the rows.
     expect(videoGroup.map((radio) => radio.closest("label")?.textContent)).toEqual([
@@ -1242,7 +1263,8 @@ describe("NewDownloadPage", () => {
       expect(radio("Plex Music")).toHaveAccessibleDescription("Audio only");
       expect(radio("Plex Videos")).toHaveAccessibleDescription("Video only");
 
-      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await chooseMode(user, "Audio");
+      expect(screen.getByRole("radio", { name: AUDIO_NAME })).toBeChecked();
       expect(radio("Plex Music")).toBeEnabled();
       expect(radio("Plex Videos")).toBeDisabled();
       await user.click(radio("Plex Music"));
@@ -1270,17 +1292,17 @@ describe("NewDownloadPage", () => {
       const { user } = await renderNewDownload();
       await analyzeSingleResult(user);
 
-      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await chooseMode(user, "Audio");
       await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
       await user.click(radio("Plex Music"));
       expect(radio("Plex Music")).toBeChecked();
 
       // Audio -> video: the Plex Music choice no longer fits.
-      await user.click(screen.getByRole("radio", { name: "Up to 720p" }));
+      await chooseMode(user, "Video");
       expect(radio("App Library")).toBeChecked();
       expect(radio("Plex Music")).toBeDisabled();
       // Back to audio: the dropped choice never comes back.
-      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await chooseMode(user, "Audio");
       expect(radio("App Library")).toBeChecked();
       expect(radio("Plex Music")).not.toBeChecked();
 
@@ -1326,7 +1348,7 @@ describe("NewDownloadPage", () => {
       await user.click(radio("App Library"));
       noCopyBox();
 
-      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await chooseMode(user, "Audio");
       await user.click(radio("Plex Music"));
       expect(copyBox()).not.toBeChecked();
     });
@@ -1368,7 +1390,7 @@ describe("NewDownloadPage", () => {
       const fetchMock = plexHandler();
       const { user } = await renderNewDownload();
       await analyzeSingleResult(user);
-      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await chooseMode(user, "Audio");
       await waitFor(() => expect(radio("Plex Music")).toBeEnabled());
       await user.click(radio("Plex Music"));
       expect(
@@ -1395,12 +1417,12 @@ describe("NewDownloadPage", () => {
       expect(copyBox()).not.toBeChecked();
 
       await user.click(copyBox());
-      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await chooseMode(user, "Audio");
       await user.click(radio("Plex Music"));
       expect(copyBox()).not.toBeChecked();
 
       await user.click(copyBox());
-      await user.click(screen.getByRole("radio", { name: "Up to 720p" }));
+      await chooseMode(user, "Video");
       await user.click(radio("Plex Videos"));
       expect(copyBox()).not.toBeChecked();
 
@@ -1416,7 +1438,7 @@ describe("NewDownloadPage", () => {
       plexHandler(false, false);
       const { user } = await renderNewDownload();
       await analyzeSingleResult(user);
-      await user.click(screen.getByRole("radio", { name: AUDIO_NAME }));
+      await chooseMode(user, "Audio");
 
       await waitFor(() =>
         expect(radio("Plex Music")).toHaveAccessibleDescription("Not available — see Settings"),
@@ -1643,15 +1665,16 @@ describe("NewDownloadPage", () => {
     it("drops the video choice and keeps Original output when switching to audio and back", async () => {
       const { fetchMock, user } = await analyzeWith(singleResult);
       await user.click(quality("Up to 720p"));
-      await user.click(
+      await chooseMode(user, "Audio");
+      expect(screen.queryByRole("group", { name: "Video formats" })).not.toBeInTheDocument();
+      expect(
         within(screen.getByRole("group", { name: "Audio formats" })).getByRole("radio", { name: /opus/i }),
-      );
-      for (const radio of within(screen.getByRole("group", { name: "Video formats" })).getAllByRole("radio")) {
-        expect(radio).not.toBeChecked();
-      }
+      ).toBeChecked();
       expect(screen.queryByText(/^Source \d/)).not.toBeInTheDocument();
-      await user.click(quality("Best Available"));
+      await chooseMode(user, "Video");
+      // The old live 720p choice never returns: back at Best Available.
       expect(quality("Best Available")).toBeChecked();
+      expect(quality("Up to 720p")).not.toBeChecked();
       await user.click(screen.getByRole("button", { name: "Download" }));
       await screen.findByText("Queued");
       expect(postedBodies(fetchMock)).toEqual([
@@ -1670,9 +1693,12 @@ describe("NewDownloadPage", () => {
     const { user } = await renderNewDownload();
 
     await analyzeSingleResult(user);
+    await chooseMode(user, "Audio");
     const audioVariant = within(
       screen.getByRole("group", { name: "Audio formats" }),
     ).getByRole("radio", { name: /opus/i });
+    // The first available audio source is selected by the mode switch.
+    expect(audioVariant).toBeChecked();
     await user.click(audioVariant);
     expect(audioVariant).toBeChecked();
     await user.click(screen.getByRole("button", { name: "Download" }));
@@ -1718,7 +1744,8 @@ describe("NewDownloadPage", () => {
           Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
 
-      await user.click(sourceRadio("Audio formats", /opus/i));
+      await chooseMode(user, "Audio");
+      expect(sourceRadio("Audio formats", /opus/i)).toBeChecked();
       expect(outputLabels()).toEqual([
         "Original / Best Available",
         "MP3",
@@ -1741,7 +1768,7 @@ describe("NewDownloadPage", () => {
       const { user } = await renderNewDownload();
       await analyzeSingleResult(user);
 
-      await user.click(sourceRadio("Audio formats", /opus/i));
+      await chooseMode(user, "Audio");
       await user.click(outputRadio("MP3"));
       await user.click(screen.getByRole("button", { name: "Download" }));
       await screen.findByText("Queued");
@@ -1798,11 +1825,11 @@ describe("NewDownloadPage", () => {
       const { user } = await renderNewDownload();
       await analyzeSingleResult(user);
 
-      await user.click(sourceRadio("Audio formats", /opus/i));
+      await chooseMode(user, "Audio");
       await user.click(outputRadio("MP3"));
-      await user.click(sourceRadio("Video formats", /^Up to 720p/));
+      await chooseMode(user, "Video");
       expect(outputRadio("Original")).toBeChecked();
-      await user.click(sourceRadio("Audio formats", /opus/i));
+      await chooseMode(user, "Audio");
       expect(outputRadio("Original / Best Available")).toBeChecked();
       expect(outputRadio("MP3")).not.toBeChecked();
 
@@ -1850,8 +1877,8 @@ describe("NewDownloadPage", () => {
       expect(screen.getByRole("button", { name: "Starting…" })).toBeDisabled();
       for (const radio of [
         ...within(outputGroup()).getAllByRole("radio"),
+        ...within(screen.getByRole("group", { name: "Audio / Video" })).getAllByRole("radio"),
         ...within(screen.getByRole("group", { name: "Video formats" })).getAllByRole("radio"),
-        ...within(screen.getByRole("group", { name: "Audio formats" })).getAllByRole("radio"),
       ]) {
         expect(radio).toBeDisabled();
       }
@@ -2045,14 +2072,11 @@ describe("NewDownloadPage", () => {
       expect(output("Original")).toBeChecked();
     });
 
-    const audioOpus = () =>
-      within(screen.getByRole("group", { name: "Audio formats" })).getByRole("radio", { name: /opus/i });
-
     it("applies a remembered MP3 on the first audio selection of a video-default source, then drops it on leaving audio", async () => {
       flow(singleResult);
       let user = await open();
       // The user really selects audio and MP3, which saves MP3.
-      await user.click(audioOpus());
+      await chooseMode(user, "Audio");
       await user.click(output("MP3"));
       expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "null")).toEqual(
         stored({ outputProfile: "mp3" }),
@@ -2063,7 +2087,7 @@ describe("NewDownloadPage", () => {
       user = await open();
       // Video default: MP3 is incompatible, so Original.
       expect(output("Original")).toBeChecked();
-      await user.click(audioOpus());
+      await chooseMode(user, "Audio");
       expect(output("MP3")).toBeChecked();
       await download(user);
       expect(bodies(fetchMock)).toEqual([
@@ -2080,11 +2104,11 @@ describe("NewDownloadPage", () => {
       seed(stored({ outputProfile: "mp3" }));
       const fetchMock = flow(singleResult);
       const user = await open();
-      await user.click(audioOpus());
+      await chooseMode(user, "Audio");
       expect(output("MP3")).toBeChecked();
-      await user.click(quality("Up to 720p"));
+      await chooseMode(user, "Video");
       expect(output("Original")).toBeChecked();
-      await user.click(audioOpus());
+      await chooseMode(user, "Audio");
       expect(output("Original / Best Available")).toBeChecked();
       expect(output("MP3")).not.toBeChecked();
       await download(user);
@@ -2099,7 +2123,7 @@ describe("NewDownloadPage", () => {
       // real explicit Original choice via MP4 first.
       await user.click(output("MP4 (compatible)"));
       await user.click(output("Original"));
-      await user.click(audioOpus());
+      await chooseMode(user, "Audio");
       expect(output("Original / Best Available")).toBeChecked();
       expect(output("MP3")).not.toBeChecked();
     });
@@ -2113,10 +2137,12 @@ describe("NewDownloadPage", () => {
       const fetchMock = flow(audioFirst);
       const user = await open();
       expect(output("Original / Best Available")).toBeChecked();
+      await chooseMode(user, "Video");
       await user.click(quality("Up to 720p"));
       expect(output("MP4 (compatible)")).toBeChecked();
-      await user.click(audioOpus());
+      await chooseMode(user, "Audio");
       expect(output("Original / Best Available")).toBeChecked();
+      await chooseMode(user, "Video");
       await user.click(quality("Up to 720p"));
       expect(output("Original")).toBeChecked();
       expect(output("MP4 (compatible)")).not.toBeChecked();
@@ -2127,6 +2153,8 @@ describe("NewDownloadPage", () => {
     it("never stores an audio variant id; the audio output profile is still remembered", async () => {
       flow(singleResult);
       const user = await open();
+      // A mode switch and an audio source choice store nothing (no mode field).
+      await chooseMode(user, "Audio");
       await user.click(within(screen.getByRole("group", { name: "Audio formats" })).getByRole("radio", { name: /opus/i }));
       expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();
       await user.click(output("MP3"));
@@ -2198,8 +2226,268 @@ describe("NewDownloadPage", () => {
     });
   });
 
+  describe("single Audio / Video mode", () => {
+    const ytMusic = (formats = singleResult.formats): NormalizedAnalysis => ({
+      ...singleResult,
+      original_url: "https://music.youtube.com/watch?v=abc123",
+      detected_platform: "youtube_music",
+      detected_platform_label: "YouTube Music",
+      formats,
+    });
+    const audioOnly = singleResult.formats.filter((format) => format.kind === "audio_only");
+    const videoOnly = singleResult.formats.filter((format) => format.kind !== "audio_only");
+    function flow(result: NormalizedAnalysis) {
+      stubEventSource();
+      return stubFetch((url, init) => {
+        if (url === "/api/v1/health") return Promise.resolve(jsonResponse({ status: "ok", database: "ok" }));
+        if (url === "/api/v1/analysis") return Promise.resolve(jsonResponse(result));
+        if (url === "/api/v1/jobs" && init?.method === "POST") return Promise.resolve(jsonResponse(queuedJob));
+        return Promise.reject(new Error(`Unexpected fetch: ${url} ${init?.method ?? "GET"}`));
+      });
+    }
+    async function open(result: NormalizedAnalysis) {
+      const fetchMock = flow(result);
+      const { user } = await renderNewDownload();
+      await analyzeSingleResult(user);
+      return { fetchMock, user };
+    }
+    const bodies = (fetchMock: ReturnType<typeof stubFetch>) =>
+      fetchMock.mock.calls
+        .filter(([url, init]) => url === "/api/v1/jobs" && init?.method === "POST")
+        .map(([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>);
+    const output = (name: string) =>
+      within(screen.getByRole("group", { name: "Output format" })).getByRole("radio", { name });
+    const download = () => screen.getByRole("button", { name: "Download" });
+    const noSources = () => {
+      expect(screen.queryByRole("group", { name: "Video formats" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Audio formats" })).not.toBeInTheDocument();
+    };
+
+    it("starts a mixed video-first source in Video and shows only the video sources", async () => {
+      const { fetchMock, user } = await open(singleResult);
+      expect(modeRadio("Video")).toBeChecked();
+      expect(modeRadio("Audio")).not.toBeChecked();
+      expect(screen.getByRole("group", { name: "Video formats" })).toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Audio formats" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Video quality" })).not.toBeInTheDocument();
+      await user.click(download());
+      await screen.findByText("Queued");
+      expect(bodies(fetchMock)).toEqual([
+        {
+          analysis_id: singleResult.analysis_id,
+          variant_id: "video-best",
+          output_profile: "original",
+          destination: "app_library",
+        },
+      ]);
+    });
+
+    it("keeps an audio-first source in Audio and posts the real audio variant with its profile", async () => {
+      const audioFirst: NormalizedAnalysis = {
+        ...singleResult,
+        formats: [...singleResult.formats].reverse(),
+      };
+      const { fetchMock, user } = await open(audioFirst);
+      expect(modeRadio("Audio")).toBeChecked();
+      expect(screen.getByRole("group", { name: "Audio formats" })).toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Video formats" })).not.toBeInTheDocument();
+      await user.click(output("MP3"));
+      await user.click(download());
+      await screen.findByText("Queued");
+      expect(bodies(fetchMock)).toEqual([
+        {
+          analysis_id: singleResult.analysis_id,
+          variant_id: "audio-opus-160",
+          output_profile: "mp3",
+          destination: "app_library",
+        },
+      ]);
+    });
+
+    it("shows only the selected kind's output profiles and posts the selected kind's variant and profile", async () => {
+      const { fetchMock, user } = await open(singleResult);
+      await chooseMode(user, "Audio");
+      expect(
+        within(screen.getByRole("group", { name: "Output format" })).getAllByRole("radio"),
+      ).toHaveLength(6);
+      await user.click(output("FLAC"));
+      await chooseMode(user, "Video");
+      expect(
+        within(screen.getByRole("group", { name: "Output format" })).getAllByRole("radio"),
+      ).toHaveLength(2);
+      await user.click(output("MP4 (compatible)"));
+      await user.click(download());
+      await screen.findByText("Queued");
+      expect(bodies(fetchMock)).toEqual([
+        {
+          analysis_id: singleResult.analysis_id,
+          variant_id: "video-best",
+          output_profile: "mp4",
+          destination: "app_library",
+        },
+      ]);
+    });
+
+    it("preselects Audio for a YouTube Music single and posts the audio variant", async () => {
+      const { fetchMock, user } = await open(ytMusic());
+      expect(modeRadio("Audio")).toBeChecked();
+      expect(modeRadio("Video")).toBeEnabled();
+      expect(screen.getByRole("group", { name: "Audio formats" })).toBeInTheDocument();
+      expect(screen.queryByRole("group", { name: "Video formats" })).not.toBeInTheDocument();
+      expect(download()).toBeEnabled();
+      await user.click(download());
+      await screen.findByText("Queued");
+      expect(bodies(fetchMock)).toEqual([
+        {
+          analysis_id: singleResult.analysis_id,
+          variant_id: "audio-opus-160",
+          output_profile: "original",
+          destination: "app_library",
+        },
+      ]);
+    });
+
+    it("lets a YouTube Music single switch to Video, showing and posting video quality only there", async () => {
+      const { fetchMock, user } = await open(ytMusic());
+      await chooseMode(user, "Video");
+      expect(modeRadio("Video")).toBeChecked();
+      expect(screen.queryByRole("group", { name: "Audio formats" })).not.toBeInTheDocument();
+      const video = within(screen.getByRole("group", { name: "Video formats" }));
+      expect(video.getByRole("radio", { name: "Best Available" })).toBeChecked();
+      await user.click(video.getByRole("radio", { name: "Up to 720p" }));
+      await user.click(download());
+      await screen.findByText("Queued");
+      expect(bodies(fetchMock)).toEqual([
+        {
+          analysis_id: singleResult.analysis_id,
+          variant_id: "video-720",
+          output_profile: "original",
+          destination: "app_library",
+        },
+      ]);
+    });
+
+    it("shows an empty Audio state for a YouTube Music single without audio-only streams, never borrowing video", async () => {
+      const { fetchMock, user } = await open(ytMusic(videoOnly));
+      expect(modeRadio("Audio")).toBeChecked();
+      expect(modeRadio("Video")).toBeEnabled();
+      expect(screen.getByText(/offers no audio-only stream/)).toBeInTheDocument();
+      noSources();
+      expect(screen.queryByRole("group", { name: "Output format" })).not.toBeInTheDocument();
+      expect(download()).toBeDisabled();
+      // Disabled means no job even if the click is forced through.
+      await user.click(download());
+      expect(bodies(fetchMock)).toHaveLength(0);
+
+      await chooseMode(user, "Video");
+      expect(screen.getByRole("group", { name: "Video formats" })).toBeInTheDocument();
+      expect(download()).toBeEnabled();
+      // A kind without a source is not offered once left; no silent change.
+      expect(modeRadio("Audio")).toBeDisabled();
+      await user.click(download());
+      await screen.findByText("Queued");
+      expect(bodies(fetchMock)).toEqual([
+        {
+          analysis_id: singleResult.analysis_id,
+          variant_id: "video-best",
+          output_profile: "original",
+          destination: "app_library",
+        },
+      ]);
+    });
+
+    it("does not offer Video for an audio-only YouTube Music source", async () => {
+      await open(ytMusic(audioOnly));
+      expect(modeRadio("Audio")).toBeChecked();
+      expect(modeRadio("Video")).toBeDisabled();
+      expect(download()).toBeEnabled();
+    });
+
+    it("offers no source and creates no job for a source without formats", async () => {
+      const { fetchMock, user } = await open({ ...singleResult, formats: [] });
+      expect(modeRadio("Audio")).toBeChecked();
+      expect(modeRadio("Video")).toBeDisabled();
+      noSources();
+      expect(download()).toBeDisabled();
+      await user.click(download());
+      expect(bodies(fetchMock)).toHaveLength(0);
+    });
+
+    it("keeps a video-only non-YouTube-Music source in Video with Audio unavailable", async () => {
+      await open({ ...singleResult, formats: videoOnly });
+      expect(modeRadio("Video")).toBeChecked();
+      expect(modeRadio("Audio")).toBeDisabled();
+      expect(download()).toBeEnabled();
+    });
+
+    it("resets the mode and every old kind choice on a new analysis, repeated id included (storage refused)", async () => {
+      refuseStorageWrites();
+      const { fetchMock, user } = await open(ytMusic());
+      await chooseMode(user, "Video");
+      await user.click(
+        within(screen.getByRole("group", { name: "Video formats" })).getByRole("radio", { name: "Up to 720p" }),
+      );
+      await user.click(output("MP4 (compatible)"));
+      await user.click(screen.getByRole("button", { name: "Analyze" }));
+      await waitFor(() => expect(modeRadio("Audio")).toBeChecked());
+      expect(fetchMock.mock.calls.filter(([url]) => url === "/api/v1/analysis")).toHaveLength(2);
+      expect(modeRadio("Video")).not.toBeChecked();
+      expect(output("Original / Best Available")).toBeChecked();
+
+      await chooseMode(user, "Video");
+      expect(
+        within(screen.getByRole("group", { name: "Video formats" })).getByRole("radio", { name: "Best Available" }),
+      ).toBeChecked();
+      expect(output("Original")).toBeChecked();
+      await user.click(download());
+      await screen.findByText("Queued");
+      expect(bodies(fetchMock)).toEqual([
+        {
+          analysis_id: singleResult.analysis_id,
+          variant_id: "video-best",
+          output_profile: "original",
+          destination: "app_library",
+        },
+      ]);
+    });
+
+    it("writes nothing to storage for a mode switch alone and adds no mode field", async () => {
+      const { user } = await open(singleResult);
+      const setItem = vi.spyOn(Storage.prototype, "setItem");
+      setItem.mockClear();
+      await chooseMode(user, "Audio");
+      await chooseMode(user, "Video");
+      expect(setItem).not.toHaveBeenCalled();
+      expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();
+      await user.click(
+        within(screen.getByRole("group", { name: "Video formats" })).getByRole("radio", { name: "Up to 720p" }),
+      );
+      expect(Object.keys(JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "{}")).sort()).toEqual(
+        ["collectionCeiling", "outputProfile", "version", "videoQuality"],
+      );
+    });
+
+    it("does not let a remembered quality come back after leaving Video, but applies it on the first Video", async () => {
+      window.localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ version: 1, videoQuality: "ceiling-720", collectionCeiling: null, outputProfile: null }),
+      );
+      const { user } = await open(ytMusic());
+      // Audio default: the remembered quality waits for Video and applies once.
+      await chooseMode(user, "Video");
+      expect(
+        within(screen.getByRole("group", { name: "Video formats" })).getByRole("radio", { name: "Up to 720p" }),
+      ).toBeChecked();
+      await chooseMode(user, "Audio");
+      await chooseMode(user, "Video");
+      expect(
+        within(screen.getByRole("group", { name: "Video formats" })).getByRole("radio", { name: "Best Available" }),
+      ).toBeChecked();
+    });
+  });
+
   describe("collection video quality", () => {
-    const baseCollection = collectionResult.collection as NonNullable<
+    const baseCollection =collectionResult.collection as NonNullable<
       NormalizedAnalysis["collection"]
     >;
     const windowResult: NormalizedAnalysis = {

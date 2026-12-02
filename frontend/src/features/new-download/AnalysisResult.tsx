@@ -37,6 +37,9 @@ interface AnalysisResultProps {
   selectedCollectionItemIds: readonly string[];
   /** Explicit collection-level mode; null until the user chooses one. */
   collectionMode: CollectionMode | null;
+  /** Effective single-item Audio / Video mode; null for collections. */
+  singleMode: OutputMediaKind | null;
+  onSelectSingleMode: (mode: OutputMediaKind) => void;
   /** Media kind the output choice applies to; null hides the output group. */
   outputKind: OutputMediaKind | null;
   outputProfile: OutputProfile;
@@ -86,6 +89,8 @@ export function AnalysisResult({
   onSelectVideoQuality,
   selectedCollectionItemIds,
   collectionMode,
+  singleMode,
+  onSelectSingleMode,
   outputKind,
   outputProfile,
   collectionQualityControl,
@@ -273,7 +278,40 @@ export function AnalysisResult({
             </section>
           ) : (
             <>
-              {videoQualityOptions.length > 0 && (
+              <fieldset className="destination-group">
+                <legend>Audio / Video</legend>
+                {(["audio", "video"] as const).map((kind) => {
+                  const hasSource =
+                    kind === "video" ? videoQualityOptions.length > 0 : audioFormats.length > 0;
+                  const checked = singleMode === kind;
+                  return (
+                    <label key={kind} className="destination-option">
+                      <input
+                        type="radio"
+                        name="single-mode"
+                        value={kind}
+                        checked={checked}
+                        disabled={selectionPending || (!hasSource && !checked)}
+                        onChange={() => onSelectSingleMode(kind)}
+                      />
+                      {kind === "audio" ? "Audio" : "Video"}
+                    </label>
+                  );
+                })}
+              </fieldset>
+
+              {singleMode === "audio" && audioFormats.length === 0 && (
+                <p className="muted-note">
+                  {videoQualityOptions.length > 0
+                    ? "This source offers no audio-only stream. Choose Video to download its video."
+                    : "This source offers no audio-only stream."}
+                </p>
+              )}
+              {singleMode === "video" && videoQualityOptions.length === 0 && (
+                <p className="muted-note">This source offers no video stream.</p>
+              )}
+
+              {singleMode === "video" && videoQualityOptions.length > 0 && (
                 <section
                   className="format-group"
                   role="group"
@@ -326,7 +364,7 @@ export function AnalysisResult({
                 </section>
               )}
 
-              {audioFormats.length > 0 && (
+              {singleMode === "audio" && audioFormats.length > 0 && (
                 <section
                   className="format-group"
                   role="group"

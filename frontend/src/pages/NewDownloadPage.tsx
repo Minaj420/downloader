@@ -52,15 +52,22 @@ interface CollectionSelectionState {
   analysisId: string;
   /** Snapshot-scoped backend item ids in the snapshot's source order. */
   selectedItemIds: string[];
-  /** Explicit user choice; never inferred or defaulted. */
+  /**
+   * Explicit user choice, except for a selectable YouTube Music collection,
+   * which starts on Audio (PRODUCT_SPEC §6); other collections have no default.
+   */
   mode: CollectionMode | null;
+  /** True while `mode` is the YouTube Music default, not yet chosen by the user. */
+  modeIsDefault: boolean;
 }
 
 /**
  * A new analysis snapshot starts from a clean selection: analyzed, selectable
- * items are selected by default within the backend cap (PRODUCT_SPEC §10);
- * the mode is an explicit choice with no default. Old item ids and the old
- * mode are never reused across snapshots.
+ * items are selected by default within the backend cap (PRODUCT_SPEC §10).
+ * The mode is an explicit choice, except that a selectable YouTube Music
+ * collection starts on Audio even when its children are videos (PRODUCT_SPEC
+ * §6; the backend-detected platform is the only signal). Old item ids and the
+ * old mode are never reused across snapshots.
  */
 function defaultCollectionSelection(
   result: NormalizedAnalysis,
@@ -70,13 +77,17 @@ function defaultCollectionSelection(
   }
   const collection = result.collection;
   const cap = Math.max(0, collection.selected_item_limit);
+  const audioDefault =
+    result.detected_platform === "youtube_music" &&
+    collection.selection_scope === "analysis_window";
   return {
     analysisId: result.analysis_id,
     selectedItemIds: collection.items
       .filter((item) => item.selectable)
       .slice(0, cap)
       .map((item) => item.item_id),
-    mode: null,
+    mode: audioDefault ? "audio" : null,
+    modeIsDefault: audioDefault,
   };
 }
 
@@ -97,6 +108,13 @@ export function NewDownloadPage() {
   } | null>(null);
   const [collectionSelection, setCollectionSelection] =
     useState<CollectionSelectionState | null>(null);
+  // Explicit single-item Audio / Video choice for one analysis snapshot. It is
+  // never persisted and is cleared on every new analysis (same id included),
+  // so the mode returns to its default.
+  const [singleModeSelection, setSingleModeSelection] = useState<{
+    analysisId: string;
+    mode: OutputMediaKind;
+  } | null>(null);
   // Explicit non-default output choice for one analysis snapshot. It is
   // cleared (not just ignored) whenever the media kind changes or a new
   // analysis succeeds, so an old choice can never come back.
@@ -241,37 +259,63 @@ export function NewDownloadPage() {
     analyze.data == null || analyze.data.content_type === "collection"
       ? []
       : buildVideoQualityOptions(analyze.data.formats);
+  const firstAudioFormat =
+    analyze.data?.formats.find((format) => format.kind === "audio_only") ?? null;
   const firstFormat = analyze.data?.formats[0] ?? null;
-  // Default: Best Available for a video source, else the first (audio) format.
-  const defaultsToVideo = firstFormat != null && firstFormat.kind !== "audio_only" &&
-    videoQualityOptions.length > 0;
+  // Single-item Audio / Video mode (PRODUCT_SPEC §6). Default: Audio for a
+  // YouTube Music source (even without an audio-only stream: the empty state
+  // is shown, never a silent switch); otherwise the kind of the first format
+  // (video when it is video and video rows exist, else audio).
+  const singleDefaultMode: OutputMediaKind | null =
+    analyze.data == null || analyze.data.content_type === "collection"
+      ? null
+      : analyze.data.detected_platform === "youtube_music"
+        ? "audio"
+        : firstFormat != null && firstFormat.kind !== "audio_only" &&
+            videoQualityOptions.length > 0
+          ? "video"
+          : "audio";
+  const singleMode: OutputMediaKind | null =
+    singleDefaultMode == null
+      ? null
+      : singleModeSelection != null &&
+          singleModeSelection.analysisId === analyze.data?.analysis_id
+        ? singleModeSelection.mode
+        : singleDefaultMode;
+  // A live variant choice only counts for the kind it was made in.
+  const variantKindOf = (variantId: string): OutputMediaKind | null => {
+    const format = analyze.data?.formats.find((entry) => entry.variant_id === variantId);
+    return format == null ? null : format.kind === "audio_only" ? "audio" : "video";
+  };
   const hasLiveVariantSelection =
-    analyze.data != null && variantSelection?.analysisId === analyze.data.analysis_id;
+    analyze.data != null &&
+    variantSelection?.analysisId === analyze.data.analysis_id &&
+    variantKindOf(variantSelection.variantId) === singleMode;
   // A remembered quality key only matches a row presented for this analysis
   // and maps to that row's current variant id; otherwise Best Available. It
-  // applies only to a video-default source with no explicit live choice.
+  // applies only in Video mode with no explicit live choice.
   const rememberedQualityOption =
-    !hasLiveVariantSelection && defaultsToVideo && rememberedValue.videoQuality != null
+    !hasLiveVariantSelection && singleMode === "video" && rememberedValue.videoQuality != null
       ? (videoQualityOptions.find((entry) => entry.key === rememberedValue.videoQuality) ?? null)
       : null;
+  // Only the selected kind supplies the variant; a kind without a source
+  // leaves no variant (and so no job) instead of borrowing the other kind.
   const selectedVariantId =
-    analyze.data == null
+    analyze.data == null || singleMode == null
       ? null
       : hasLiveVariantSelection && variantSelection != null
         ? variantSelection.variantId
-        : rememberedQualityOption != null
-          ? rememberedQualityOption.variantId
-          : defaultsToVideo
-            ? videoQualityOptions[0].variantId
-            : (firstFormat?.variant_id ?? null);
+        : singleMode === "video"
+          ? (rememberedQualityOption?.variantId ?? videoQualityOptions[0]?.variantId ?? null)
+          : (firstAudioFormat?.variant_id ?? null);
   const selectedQualityKey =
-    hasLiveVariantSelection && variantSelection != null
-      ? variantSelection.quality
-      : rememberedQualityOption != null
-        ? rememberedQualityOption.key
-        : defaultsToVideo
-          ? BEST_VIDEO_QUALITY_KEY
-          : null;
+    singleMode !== "video" || selectedVariantId == null
+      ? null
+      : hasLiveVariantSelection && variantSelection != null
+        ? variantSelection.quality
+        : rememberedQualityOption != null
+          ? rememberedQualityOption.key
+          : BEST_VIDEO_QUALITY_KEY;
 
   // Only the selection bound to the displayed analysis snapshot is live.
   const activeCollectionSelection =
@@ -284,10 +328,8 @@ export function NewDownloadPage() {
   // Output kind follows the backend rule: audio_only -> audio, video_only /
   // muxed -> video; collections follow the explicit mode. Legacy previews,
   // an unchosen mode or a missing single variant offer no output choice.
-  const singleVariantKind = (variantId: string | null): OutputMediaKind | null => {
-    const format = analyze.data?.formats.find((entry) => entry.variant_id === variantId);
-    return format == null ? null : format.kind === "audio_only" ? "audio" : "video";
-  };
+  const singleVariantKind = (variantId: string | null): OutputMediaKind | null =>
+    variantId == null ? null : variantKindOf(variantId);
   const outputKind: OutputMediaKind | null =
     analyze.data == null
       ? null
@@ -431,6 +473,27 @@ export function NewDownloadPage() {
     if (applied) clearRemembered({ outputProfile: null });
   };
 
+  // Switching the single-item Audio / Video mode starts the new kind from its
+  // defaults: the old live source choice is dropped, a remembered quality that
+  // was applied (or explicitly overridden) while leaving Video never returns,
+  // and the output/destination reset follows the usual kind-change rule. The
+  // switch alone writes nothing to storage.
+  const handleSelectSingleMode = (mode: OutputMediaKind) => {
+    const result = analyze.data;
+    if (result == null || result.content_type === "collection" || singleMode == null ||
+      mode === singleMode || analyze.isPending || createJob.isPending || createPending.current) {
+      return;
+    }
+    const available = mode === "video" ? videoQualityOptions.length > 0 : firstAudioFormat != null;
+    if (!available) return;
+    leaveKindFor(mode);
+    if (singleMode === "video" && (hasLiveVariantSelection || rememberedQualityOption != null)) {
+      clearRemembered({ videoQuality: null });
+    }
+    setVariantSelection(null);
+    setSingleModeSelection({ analysisId: result.analysis_id, mode });
+  };
+
   const handleSelectVariant = (variantId: string) => {
     const result = analyze.data;
     if (result == null || analyze.isPending || createJob.isPending || createPending.current) return;
@@ -519,8 +582,15 @@ export function NewDownloadPage() {
     }
     // The first explicit mode keeps the remembered values (applied only where
     // valid for it); a later mode change resets them like any other choice.
+    // Leaving a YouTube Music default is the first explicit choice: only a
+    // profile that was really applied (live or remembered) is dropped.
     if (previousMode != null && mode !== previousMode) {
-      clearRemembered({ outputProfile: null });
+      const rememberedProfile = rememberedValue.outputProfile;
+      const applied =
+        activeCollectionSelection?.modeIsDefault !== true ||
+        liveOutputSelection != null ||
+        (rememberedProfile != null && outputProfilesFor(previousMode).includes(rememberedProfile));
+      if (applied) clearRemembered({ outputProfile: null });
     }
     // Audio has no video ceiling: a stale choice never returns on video.
     if (mode === "audio") {
@@ -528,7 +598,7 @@ export function NewDownloadPage() {
       clearRemembered({ collectionCeiling: null });
     }
     setCollectionSelection((current) =>
-      current == null ? current : { ...current, mode },
+      current == null ? current : { ...current, mode, modeIsDefault: false },
     );
   };
 
@@ -541,6 +611,9 @@ export function NewDownloadPage() {
       onSuccess: (result) => {
         if (!mounted.current) return;
         setCollectionSelection(defaultCollectionSelection(result));
+        // The single-item Audio / Video mode returns to its default, even for
+        // a repeated analysis id.
+        setSingleModeSelection(null);
         // A single-video quality/variant choice never survives a new analysis,
         // even with a repeated analysis id: it restarts at Best Available.
         setVariantSelection(null);
@@ -910,6 +983,8 @@ export function NewDownloadPage() {
           onSelectVideoQuality={handleSelectVideoQuality}
           selectedCollectionItemIds={activeCollectionSelection?.selectedItemIds ?? []}
           collectionMode={activeCollectionSelection?.mode ?? null}
+          singleMode={singleMode}
+          onSelectSingleMode={handleSelectSingleMode}
           outputKind={outputKind}
           outputProfile={outputProfile}
           collectionQualityControl={offersVideoCeiling ? videoCeilingControl : null}
