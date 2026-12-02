@@ -7,7 +7,7 @@
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
 ## Sıradaki iş
 - M7-PlexLayout kapandı; kapsamda plansız v0.1 zorunluluğu yok. Önceki homelab Compose/Plex smoke PASS; kullanıcı Unicode düzeltmesinde otomatik testi yeterli buldu. Should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
-- M6.7: kullanıcı Compose kapak 3/3 ve Clear History 23 kayıt/Library korundu. Yerel gate 7/8 (Docker mount reddi; ilgili test konteynerde geçti). Önceki Python 3.12 koşusu 3917 geçti/2 başarısız/3 atlandı; Plex yol döngüsü ve FFmpeg iptal test düzeneği düzeltildi. Sırada 3.12 hedefli doğrulama, ardından tam kapanış gate'i. Should-fix: ARCH §14 eski yalnız-etiket tekrar denemesi.
+- M6.7 kapandı: kullanıcı Compose kapak 3/3; Clear History 23 kayıt, Library korundu. M6.7 kapsamında plansız v0.1 zorunluluğu yok. Should-fix: ARCH §14 eski yalnız-etiket tekrar denemesi. Sırada v0.1 arayüz paketi (ARCH §59 madde 10).
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.
 - M6-Q20 kapandı: Compose seçici/Ses PASS, Shorts 4/4, 1080×1920 doğrulandı; tavan dışı yedek otomatik PASS, uygun canlı kaynak yok, kullanıcı kapanışı onayladı. Katalog eşleşmesi (§16) gerekirse önce koleksiyonlarda.
@@ -55,7 +55,7 @@
 - 2026-11-17 kullanıcı Fedora Compose Q18 PASS: single/collection5.5s, idle0.8s, Exit0/OOMfalse, exec doğrulandı.
 - Mix4 sabit seçim/completed korundu, auto-resume yok, Retry46→48; MKV VP9/Opus200s tam decode kullanıcı PASS.
 - Host RPM Fusion FFmpeg smoke 23 PASS/0 SKIP; container libx264 ayrıca görüldü. Sonraki skip'i bildir.
-- 2026-12-01 yerel macOS M7 gate 8/8 PASS: backend 3738 geçti/30 atlandı/4 uyarı; önceki FFmpeg timeout testi geçti. Frontend 427 test, kontrast 20/20. Compose smoke değil.
+- 2026-12-02 M6.7 gate 8/8 PASS: yerel Linux 7 kontrol (frontend 427 test, kontrast 20/20); kullanıcı Linux Docker Python 3.12 tam pytest 3921 geçti/3 atlandı/4 uyarı. Compose smoke ayrı.
 ## Bilinen riskler
 - Accepted: YouTube'da aynı gerçek başlık ve eksik availability yanlışlıkla elenebilir. Queue Retry hatası yüzey kaybolunca tekrar seslendirilebilir.
 - Accepted: smoke idle kontrolü atomik değil; testte başka iş başlatılmaz; kullanıcı ağ/restart kurtarma PASS.
