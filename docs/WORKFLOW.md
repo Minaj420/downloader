@@ -283,21 +283,25 @@ Sonnet ile başlayan görev içindir. Sessiz family geçişi yoktur. Aynı model
 hatasında tekrar yoktur; model değiştirmek tek review düzeltme turu sınırını sıfırlamaz.
 Adapter session geçmişi tutmaz; bunlar lead politikasıdır.
 
-`--log` isteğe bağlı tek runtime çıktısıdır: ignored
-`tmp/claude/<timestamp>-<pid>.jsonl`. Task/summary deposu, UUID görev kimliği,
+Log varsayılan açıktır ve tek runtime çıktısıdır: ignored
+`tmp/claude/<timestamp>-<pid>.jsonl`. `--no-log` yalnız kullanıcı isterse kullanılır;
+`--log` uyumluluk için kabul edilir ve etkisizdir, ikisi birlikte CLI hatasıdır. Task/summary deposu, UUID görev kimliği,
 active/stale lock ve fix-used kaydı yoktur; eski taslak günlükleri otomatik silinmez.
 Başta basılan `WATCH: bash scripts/claude-watch.sh tmp/claude/<dosya>.jsonl` komutu
-ikinci terminalde yalnız logu okur; açıklama, tool çağrısı/sonucu ve modelin test
-çıktıları görünür, gizli düşünce süreci görünmez. İzleyici Ctrl+C ile kapanınca
+ikinci terminalde yalnız logu okur; Claude metni, tek satırlık tool özetleri ve kısaltılmış
+sonuçlar görünür (hata/Bash çıktısında son satırlar; terminalde renkli, `NO_COLOR` ile düz),
+gürültü olayları ve gizli düşünce süreci görünmez. İzleyici Ctrl+C ile kapanınca
 Claude'a sinyal göndermez. **Asıl lead çağrısı/terminali açık kalmalıdır.**
 Lead'in araç çıktısı bazen çağrı tamamlanınca döner; WATCH satırının kullanıcıya
 anında ulaşacağı garanti değildir. Gerekirse kullanıcı logu tmp/claude altında
 seçer. Final result yoksa izleyici bekler; Ctrl+C ile çıkılır, adapter eksik finali
-başarılı saymaz. İzleyici final result'ta çıkar; process exit doğrulamasının kaynağı
+başarılı saymaz. İzleyici final result'ta çıkar; aynı logda finalden önce izin reddi
+görülürse final başarı alanlı olsa da yeşil gösterilmez ve tekli izleyici 1 ile çıkar;
+follow-latest log değişince bu durumu sıfırlar; process exit doğrulamasının kaynağı
 adapter'ın son raporudur. Stderr asıl terminaldedir. Log hassas kaynak metni içerebilir.
 Tek komutlu izleme: ikinci terminalde bir kez
-`bash scripts/claude-watch.sh --follow-latest` çalıştırılır; lead Claude çağrıları `--log`
-ile başlatılmalıdır. Mod tmp/claude altındaki en yeni (dosya adı sıralı) logu baştan
+`bash scripts/claude-watch.sh --follow-latest` çalıştırılır; lead Claude çağrılarını
+`--no-log` olmadan başlatır ve dönen WATCH satırını kullanıcıya aktarır. Mod tmp/claude altındaki en yeni (dosya adı sıralı) logu baştan
 gösterir, her saniye yeni log arar, yeni log çıkınca (eskisi bitmemiş olsa da) başlık
 basıp ona geçer ve ekranı temizlemez. Log yoksa dizini oluşturmadan “Yeni görev
 bekleniyor” der; final result'ta çıkmaz, bekleme mesajını bir kez basıp yeni görevi
@@ -332,7 +336,8 @@ doğrulanmış iddia edilmez. Server/tmux/ek altyapı yoktur.
   Büyük diff’i önce `git diff --stat`, sonra dosya dosya `git diff -- <dosya>` ile al; çıktı kesilirse değişen bölümü Read ile satır aralığı vererek oku; geçici çıktı dosyalarına/repo dışına erişme.
 - Her iki implement modeli aynı normal Edit/Write ve yalnız proje test/lint Bash izinlerini alır:
   backend `.venv/bin/pytest`, `.venv/bin/ruff check`, `.venv/bin/mypy`; frontend
-  `npm test`, `npm run lint/typecheck/build/check:contrast`. İlgili backend/frontend
+  `npm test`, `npm run lint/typecheck/build/check:contrast`. Pytest için ayrıca
+  `rtk test .venv/bin/pytest ...` ve `rtk recall <id>` izinlidir (bkz. Gate ve STATE). İlgili backend/frontend
   dizinine ayrı `cd` ile geçebilir; zincir/pipe/yönlendirme yoktur. Git yazma,
   destructive shell, başka CLI/ajan komutu allow listesinde değildir; `dontAsk`
   izin isteyen diğer eylemleri reddeder. STATE ve kalıcı ajan config düzenlemesi yasaktır.
@@ -407,6 +412,12 @@ Küçük işlerde yalnız görevdeki hedefli kontroller. Milestone kapanışınd
 backend `.venv/bin/ruff check .`, `.venv/bin/mypy app tests`, `.venv/bin/pytest`;
 frontend `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`,
 `npm run check:contrast`. Her biri kendi backend/frontend çalışma dizininde.
+Pytest çıktısı token tasarrufu için `rtk test .venv/bin/pytest ...` ile çalıştırılır
+(checker, fast-worker, lead ve Claude implement); rtk özet verir, çıkış kodunu korur.
+rtk ajan PATH üzerinde bulunmalıdır; yalnız komut bulunamadığında çıplak
+`.venv/bin/pytest` kullanılır. İzin reddi veya gerçek pytest hatasında yeniden deneme
+yoktur; `rtk recall <id>` yalnız çıktı recall kimliği veriyorsa kullanılır. Ruff/mypy/frontend çıktıları zaten kısa olduğundan rtk'siz kalır;
+reviewer diff'i rtk'siz okur.
 Uygulama gate komutları aynen geçerlidir; yalnız belge işi uygulama gate'i gerektirmez.
 Milestone kapanış checklist'i şu soruyu içerir: “Herhangi bir v0.1-required spec maddesi
 plansız kaldı mı?” Cevap kapanış raporuna yazılır; yeni gate/araç/config değildir.

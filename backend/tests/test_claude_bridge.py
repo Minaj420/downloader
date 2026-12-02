@@ -37,9 +37,12 @@ def events():
 
 
 @pytest.fixture
-def bridge(monkeypatch):
+def bridge(monkeypatch, tmp_path):
     module = load("claude-agent")
     monkeypatch.setattr(module, "git_context", lambda: "fixed read-only snapshot")
+    # Logging is on by default; never write into the real repo tmp/claude.
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    monkeypatch.setattr(module, "LOGS", tmp_path / "tmp" / "claude")
     calls = []
 
     class Input(io.StringIO):
@@ -196,7 +199,9 @@ def test_cli_model_selection_and_report(bridge, monkeypatch, capsys, role, model
     bridge.events[0]["model"] = f"claude-{expected}-fake"
     assert bridge.main() == 0
     assert bridge.calls[0].argv[:4] == ["claude", "-p", "--model", expected]
-    report = json.loads(capsys.readouterr().out)
+    output = capsys.readouterr().out
+    assert output.startswith("WATCH: bash scripts/claude-watch.sh tmp/claude/")
+    report = json.loads(output[output.index("{"):])
     assert report["requested_model"] == expected
     assert report["observed_model"] == f"claude-{expected}-fake"
     assert report["success"] is True
@@ -282,6 +287,7 @@ BASE_TEST_PERMISSIONS = [
     "Bash(npm run build *)", "Bash(npm run check:contrast *)",
     "Bash(npm test)", "Bash(npm run lint)", "Bash(npm run typecheck)",
     "Bash(npm run build)", "Bash(npm run check:contrast)",
+    "Bash(rtk test .venv/bin/pytest *)", "Bash(rtk recall *)",
 ]
 IMPLEMENT_DENY = ENV_DENY + [
     "Edit(./STATE.md)", "Write(./STATE.md)", "Edit(./.claude/**)", "Write(./.claude/**)",
@@ -446,8 +452,8 @@ def test_maintenance_cli_happy_path(bridge, monkeypatch, tmp_path, capsys, use_l
         monkeypatch.setattr(sys, "stdin", io.StringIO(task))
     else:
         argv.insert(2, task)
-    if use_log:
-        argv.append("--log")
+    if not use_log:
+        argv.append("--no-log")
     monkeypatch.setattr(sys, "argv", argv)
     assert bridge.main() == 0
     assert len(bridge.calls) == 1
@@ -517,7 +523,7 @@ def test_git_snapshot_is_fixed_read_only(monkeypatch):
 def test_watcher_render_and_sigint_does_not_signal_worker(tmp_path):
     watcher = load("claude-watch")
     assert "Öneri ve gerekçe" in watcher.render(events()[1])
-    assert "TOOL Bash" in watcher.render(events()[1])
+    assert "▸ Bash" in watcher.render(events()[1]) and "npm test" in watcher.render(events()[1])
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     script = scripts / "claude-watch.py"
@@ -671,6 +677,133 @@ def test_legacy_single_log_exits_on_result(tmp_path):
         assert observer.stdout is not None and "must-fix yok" in observer.stdout.read()
     finally:
         stop(observer)
+
+
+CLEAN_FINAL = {"type": "result", "subtype": "success", "is_error": False,
+               "result": "temiz sonuc", "duration_ms": 1000}
+DENIALS = [
+    {"type": "system", "subtype": "permission_denied", "tool": "Bash"},
+    {"type": "user", "permission_denials": [{"tool_name": "Bash"}]},
+]
+
+
+@pytest.mark.parametrize("denial", DENIALS)
+def test_single_watcher_earlier_denial_makes_clean_final_fail(tmp_path, denial):
+    write_log(tmp_path, "sample.jsonl", events()[0], denial, CLEAN_FINAL)
+    observer = watcher_process(tmp_path, "tmp/claude/sample.jsonl")
+    try:
+        assert observer.wait(timeout=10) == 1
+        assert observer.stdout is not None
+        out = observer.stdout.read()
+        assert "BİTTİ ✗" in out and "BİTTİ ✓" not in out
+    finally:
+        stop(observer)
+
+
+def test_follow_latest_denial_does_not_leak_into_next_clean_log(tmp_path):
+    write_log(tmp_path, "20260101-000001-000000-1.jsonl", DENIALS[0], CLEAN_FINAL)
+    observer = watcher_process(tmp_path, "--follow-latest")
+    try:
+        lines = read_until(observer, "bekleniyor")
+        assert "BİTTİ ✗" in "".join(lines) and "BİTTİ ✓" not in "".join(lines)
+        write_log(tmp_path, "20260101-000002-000000-2.jsonl", CLEAN_FINAL)
+        lines = read_until(observer, "BİTTİ ✓")
+        assert "BİTTİ ✗" not in "".join(lines)
+        write_log(tmp_path, "20260101-000003-000000-3.jsonl", text_event("devam"))
+        read_until(observer, "devam")
+        assert observer.poll() is None
+    finally:
+        stop(observer)
+    assert observer.returncode == 0
+
+
+def test_watcher_survives_null_or_wrong_type_tool_paths(tmp_path):
+    watcher = load("claude-watch")
+    bad = [
+        {"type": "tool_use", "id": "a", "name": "Read", "input": {"file_path": None}},
+        {"type": "tool_use", "id": "b", "name": "Edit", "input": {"file_path": 7}},
+        {"type": "tool_use", "id": "c", "name": "Grep", "input": {"pattern": "x", "path": None}},
+        {"type": "tool_use", "id": "d", "name": "Glob", "input": {"pattern": "x", "path": 3}},
+        {"type": "tool_use", "id": "e", "name": "Bash", "input": {"command": None}},
+        {"type": "tool_use", "id": "f", "name": "Grep", "input": {"pattern": ["x"]}},
+    ]
+    assert watcher.render({"type": "assistant", "message": {"content": bad}})
+    write_log(tmp_path, "sample.jsonl",
+              {"type": "assistant", "message": {"content": bad}}, CLEAN_FINAL)
+    observer = watcher_process(tmp_path, "tmp/claude/sample.jsonl")
+    try:
+        assert observer.wait(timeout=10) == 0
+        assert observer.stdout is not None and "temiz sonuc" in observer.stdout.read()
+    finally:
+        stop(observer)
+
+
+def test_implement_may_shorten_pytest_with_rtk_but_readonly_roles_may_not(bridge):
+    for role in ("implement", "consult"):
+        bridge.events[0]["model"] = "claude-sonnet-fake" if role == "implement" else None
+        assert bridge.run(role, "task") == 0
+    implement, consult = bridge.calls
+    allow = json.loads(implement.argv[implement.argv.index("--settings") + 1])
+    assert {"Bash(rtk test .venv/bin/pytest *)", "Bash(rtk recall *)"} <= set(
+        allow["permissions"]["allow"])
+    assert not any(x.startswith("Bash(rtk") and "pytest" not in x and "recall" not in x
+                   for x in allow["permissions"]["allow"])
+    assert "rtk test .venv/bin/pytest" in implement.stdin.saved
+    assert "rtk yoksa doğrudan" not in implement.stdin.saved
+    assert "PATH üzerinde bulunmalıdır" in implement.stdin.saved
+    assert "Yalnız rtk komutu bulunamadığında çıplak" in implement.stdin.saved
+    assert "yeniden deneme" in implement.stdin.saved
+    readonly = json.loads(consult.argv[consult.argv.index("--settings") + 1])
+    assert not any("rtk" in x for x in readonly["permissions"]["allow"])
+    assert "rtk" not in consult.stdin.saved
+
+
+def test_cli_logs_by_default_and_no_log_opts_out(bridge, monkeypatch, capsys):
+    bridge.events[0]["model"] = "claude-sonnet-fake"
+    monkeypatch.setattr(sys, "argv", ["bridge", "implement", "task"])
+    assert bridge.main() == 0
+    logs = list(bridge.LOGS.glob("*.jsonl"))
+    assert len(logs) == 1 and f"WATCH: bash scripts/claude-watch.sh tmp/claude/{logs[0].name}" \
+        in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", ["bridge", "implement", "task", "--no-log"])
+    assert bridge.main() == 0
+    assert len(list(bridge.LOGS.glob("*.jsonl"))) == 1
+    assert "WATCH:" not in capsys.readouterr().out
+
+
+def test_cli_log_and_no_log_together_rejected(bridge, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["bridge", "implement", "task", "--log", "--no-log"])
+    with pytest.raises(SystemExit) as exc:
+        bridge.main()
+    assert exc.value.code == 2 and "mutually exclusive" in capsys.readouterr().err
+    assert not bridge.calls and not bridge.LOGS.exists()
+
+
+def test_watcher_summarises_tools_hides_noise_and_trims_results():
+    watcher = load("claude-watch")
+    assert watcher.render({"type": "rate_limit_event"}) is None
+    assert watcher.render({"type": "system", "subtype": "hook_started"}) is None
+    init = watcher.render(
+        {"type": "system", "subtype": "init", "model": "claude-x", "tools": ["A"] * 50}
+    )
+    assert "claude-x" in init and "tools" not in init
+    read = {"type": "tool_use", "id": "r1", "name": "Read",
+            "input": {"file_path": str(watcher.ROOT / "backend" / "app.py")}}
+    assert "▸ Read" in watcher.render({"type": "assistant", "message": {"content": [read]}})
+    assert "backend/app.py" in watcher.render({"type": "assistant", "message": {"content": [read]}})
+    body = "\n".join(f"line {i}" for i in range(400))
+    ok = watcher.render({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "r1", "content": body}]}})
+    assert "400 satır" in ok and "line 399" not in ok
+    bash = {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "npm test"}}
+    watcher.render({"type": "assistant", "message": {"content": [bash]}})
+    err = watcher.render({"type": "user", "message": {"content": [{
+        "type": "tool_result", "tool_use_id": "b1", "is_error": True,
+        "content": [{"type": "text", "text": body}]}]}})
+    assert "✗" in err and "line 399" in err and "line 0\n" not in err
+    done = watcher.render({"type": "result", "is_error": False, "duration_ms": 252000,
+                           "num_turns": 31, "result": "özet"})
+    assert "BİTTİ ✓" in done and "4m12s" in done and "31 tur" in done and "özet" in done
 
 
 @pytest.mark.parametrize("args", [[], ["--follow-latest", "tmp/claude/x.jsonl"]])

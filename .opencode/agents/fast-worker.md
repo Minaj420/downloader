@@ -20,6 +20,8 @@ permission:
     "git log*": allow
     "git show*": allow
     ".venv/bin/pytest*": allow
+    "rtk test .venv/bin/pytest*": allow
+    "rtk recall *": allow
     ".venv/bin/ruff*": allow
     ".venv/bin/mypy*": allow
     "npm run *": allow

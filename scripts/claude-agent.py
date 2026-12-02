@@ -17,6 +17,8 @@ TEST_PERMISSIONS = [
     "Bash(npm run build *)", "Bash(npm run check:contrast *)",
     "Bash(npm test)", "Bash(npm run lint)", "Bash(npm run typecheck)",
     "Bash(npm run build)", "Bash(npm run check:contrast)",
+    # rtk shortens pytest output; recall returns the stored full output when needed.
+    "Bash(rtk test .venv/bin/pytest *)", "Bash(rtk recall *)",
 ]
 COMMON = (
     "Türkçe cevap ver. AGENTS.md ve docs/WORKFLOW.md ile ilgili spec/kod/testleri oku. "
@@ -138,6 +140,10 @@ def run(role, prompt, resume=None, log=None, model=None, *, maintain_commands=Fa
     instruction = MAINTENANCE_INSTRUCTION if maintain_commands else (
         "Yalnız görevde izin verilen dosyaları düzenle. Önceden kararlaştırılmış hedefli "
         "test/lint komutlarını kendin çalıştır; sonuçları PASS/FAIL/NOT RUN olarak raporla. "
+        "Backend pytest'i kısa çıktı için rtk test .venv/bin/pytest ... ile çalıştır; rtk "
+        "ajan PATH üzerinde bulunmalıdır. Yalnız rtk komutu bulunamadığında çıplak "
+        ".venv/bin/pytest kullan; izin reddi veya gerçek pytest hatasında yeniden deneme "
+        "yok. Yalnız çıktı recall kimliği veriyorsa rtk recall <id> kullan. "
         "Bash yalnız backend/frontend hedefli kontroller içindir. İlgili dizine geçmek "
         "için ayrı cd backend veya cd frontend çağrısı yap; zincir/pipe/yönlendirme kullanma. "
         "Dosya okuma/arama için Read/Grep/Glob kullan; Bash ile git/ls/cat denemesi yapma. "
@@ -207,11 +213,16 @@ def main():
     parser.add_argument("--resume", metavar="SESSION_ID")
     parser.add_argument("--model", choices=("sonnet", "opus"),
                         help="implement defaults to sonnet; consult/review require opus")
-    parser.add_argument("--log", action="store_true", help="Save stream JSONL under tmp/claude")
+    parser.add_argument("--log", action="store_true",
+                        help="Accepted for compatibility; logging is on by default")
+    parser.add_argument("--no-log", action="store_true",
+                        help="Do not save stream JSONL under tmp/claude")
     parser.add_argument("--maintain-commands", action="store_true",
                         help="implement only, no --resume: edit bodies of devam.md and "
                              "oturumabasla.md under .opencode/commands; no Bash/Write")
     args = parser.parse_args()
+    if args.log and args.no_log:
+        parser.error("--log and --no-log are mutually exclusive")
     try:
         check_maintenance(args.role, args.resume, args.maintain_commands)
     except ValueError as exc:
@@ -226,7 +237,7 @@ def main():
     if not prompt.strip():
         parser.error("Nonempty prompt required")
     try:
-        if not args.log:
+        if args.no_log:
             return run(args.role, prompt, args.resume, model=model,
                        maintain_commands=args.maintain_commands)
         if LOGS.is_symlink() or (ROOT / "tmp").is_symlink():

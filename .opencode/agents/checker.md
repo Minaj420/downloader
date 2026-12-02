@@ -17,6 +17,8 @@ permission:
     "*": deny
     "git status*": allow
     ".venv/bin/pytest*": allow
+    "rtk test .venv/bin/pytest*": allow
+    "rtk recall *": allow
     ".venv/bin/ruff check*": allow
     ".venv/bin/mypy*": allow
     "npm run lint": allow
@@ -43,7 +45,8 @@ yalnız kontroller sırasında **ortaya çıkan yeni** tracked değişiklik FAIL
 
 İstenen kontrolleri çalıştır. Belirtilmemişse full gate'ler:
 
-- `backend/`: `.venv/bin/ruff check .`, `.venv/bin/mypy app tests`, `.venv/bin/pytest -q`
+- `backend/`: `.venv/bin/ruff check .`, `.venv/bin/mypy app tests`, `rtk test .venv/bin/pytest -q`
+  (rtk çıktıyı özetler; FAIL ayrıntısı için çıktıdaki `rtk recall <id>`; rtk yoksa `.venv/bin/pytest -q`)
 - `frontend/`: `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run check:contrast`
 
 Docker kontrolü yalnız açıkça istenirse: `docker compose` yoksa `podman compose`

@@ -38,6 +38,8 @@ permission:
     "bash scripts/claude-agent.sh implement": allow
     "bash scripts/claude-agent.sh implement *": allow
     ".venv/bin/pytest*": allow
+    "rtk test .venv/bin/pytest*": allow
+    "rtk recall *": allow
     ".venv/bin/ruff*": allow
     ".venv/bin/mypy*": allow
     "npm run *": allow
@@ -90,8 +92,11 @@ gömülü tek tırnağı `'"'"'` ile escape et. Bash aracında stdin input alan�
 quote edilmiş argüman kullan; pipe/yönlendirme veya eval kullanma. Wrapper içeride
 argv/stdin ile aktarır.
 Seçilen Claude uygulayıcı hedefli testleri kendisi çalıştırır; adapter test çalıştırmaz.
-Shell string/eval/pipe/yönlendirme kurma. Uzun timeout kullan. İsteğe bağlı `--log`
-WATCH komutunu basar; araç çıktısı gecikebildiğinden anında görünürlük vaat etme.
+Shell string/eval/pipe/yönlendirme kurma. Uzun timeout kullan. Log varsayılan açıktır
+(`--no-log` yalnız kullanıcı isterse); adapter başta WATCH satırını basar. Çağrı dönünce
+WATCH satırını kullanıcıya aktar; canlı izleme için ikinci terminalde
+`bash scripts/claude-watch.sh --follow-latest` yeterlidir. Araç çıktısı gecikebildiğinden
+anında görünürlük vaat etme.
 İkinci terminalde salt-okunur izleyici kapanınca iş sürer, lead'in çağrısı açık kalır.
 Native attach doğrulandı deme. Sonnet ve Opus kodunu GPT `reviewer` bağımsız inceler. Düzeltme
 turunu sen yönet; mümkünse aynı rolde `--resume <claude-session-id>` kullan. Tur sınırı ve
