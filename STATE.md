@@ -3,10 +3,10 @@
 - Mod: Normal; Claude-only döneminden bekleyen GPT incelemesi kapandı.
 - Lead/reviewer/implementer tanımı GPT‑6.2 Sol (implementer pasif); Luna/Claude değişmedi. ARCH-A tamam: smoke/kapanış STATE'te; ARCH bayat durumları güncellenir, karar çatışmasında durulur.
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
+- OPS-RESTORE: 2026-12-03 kullanıcı smoke'u PASS; iki izole Compose ortamında aynı v0.1.0 imajıyla örnek yedekten geçmiş, katalog ve dosya doğrulandı. Canlı yedek/Plex, sürümler arası dönüş ve kesilmiş işler denenmedi.
 ## Sıradaki iş
 - v0.1 kapandı (`v0.1.0`): son gate 8/8, kullanıcı Docker Compose kabulü 5/5 PASS; plansız v0.1 zorunluluğu saptanmadı.
-- 1. **OPS-RESTORE (sıradaki bakım, başlanmadı):** Canlı kuruluma yazmadan ayrı bir Compose ortamında yedekten geri dön; geçmiş ve katalogdaki dosya bağlantılarını doğrula.
-- 2. **OPS-CI (prova sonrası, kapsam onayı bekliyor):** Tek GitHub Actions workflow ile push ve PR'da mevcut komutları çalıştır: Dockerfile ile aynı Python 3.12'de backend pytest/Ruff/mypy, frontend test/lint. Yeni validator, image registry, deploy, homelab erişimi ve secret kapsam dışı.
+- **OPS-CI (sıradaki aday, kapsam onayı bekliyor):** Tek GitHub Actions workflow ile push ve PR'da mevcut komutları çalıştır: Dockerfile ile aynı Python 3.12'de backend pytest/Ruff/mypy, frontend test/lint. Yeni validator, image registry, deploy, homelab erişimi ve secret kapsam dışı.
 - Paralel: normal kullanımda takılınan yerler v0.2 kapsamı için not edilir. Onay bekleyen diğer adaylar: non-root container, yt-dlp sabitleme ve v0.2 kapsamı.
 - **DOCS-ARCH-SPLIT (onaysız öneri):** `ARCHITECTURE.md` güncel mimari referansı olarak kalsın; kararlar `docs/decisions/`, milestone tasarım ve tarihçesi `docs/design/` altında, durum `STATE.md`'de. İçerik silinmez; taşınır ve linklenir, onaylı kararlarla öneriler ayrı kalır. İlk adım yalnız kapanmış milestone tarihçesi; kalanı sonraya.
 - **Library → Dosyayı indir (v0.2, onaysız öneri; M8'den ayrı):** App Library veya Plex'te kayıtlı tek parçayı tarayıcıdan olduğu gibi indir; yeniden dönüştürme, sunucuda ek kopya ve albüm ZIP'i ilk kapsamın dışında.
