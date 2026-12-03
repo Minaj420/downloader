@@ -130,6 +130,12 @@ Kota/provider/kimlik hatasında tekrar veya sessiz model fallback yok. İzin red
 başka rol/yolla aşma. Kapsam dışı ihtiyaç, beklenmeyen git değişikliği, etkileşimli
 onay ve çözülemeyen must-fix durma nedenidir. Durma, WIP korumasını engellemez.
 
+Kapanış raporunda lead, yalnız o işe ait uygulama kodu ve test kodu için net satır farkını
+(eklenen eksi silinen) ayrı ayrı, ikisi de sıfır olsa dahi tek satırda yazar:
+`Satır farkı: uygulama +X / test +Y` (azalış eksi, sıfır 0). Uygulama/test kodu olmayan
+değişiklikler (belge, STATE, config vb.) iki toplama katılmaz. Bu yalnız görünürlüktür;
+yeni eşik, otomasyon, commit engeli veya kalıcı sayaç yoktur.
+
 ## Sürüm yönetimi (KARAR)
 
 Kullanıcı kararıdır; yetkili tek kaynak burasıdır. Bu bölüm yeni gate, komut, izin,
