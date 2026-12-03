@@ -1,10 +1,14 @@
 import asyncio
+import logging
+import sqlite3
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -571,4 +575,146 @@ async def test_retry_commit_visible_lock_skips_old_runtime_until_post_reset(
         if retried is not None:
             await asyncio.gather(retried, return_exceptions=True)
         await manager.stop()
+        await h.engine.dispose()
+
+
+def _sqlite_error(tmp_path: Path, *, busy: bool) -> sqlite3.OperationalError:
+    """Genuine SQLite error metadata: BUSY from a held exclusive lock, or ERROR."""
+    path = str(tmp_path / ("busy.db" if busy else "plain.db"))
+    holder = sqlite3.connect(path, isolation_level=None)
+    other = sqlite3.connect(path, timeout=0, isolation_level=None)
+    try:
+        holder.execute("create table t (x)")
+        if busy:
+            holder.execute("begin exclusive")
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            other.execute("select * from t" if busy else "select * from missing")
+        expected = sqlite3.SQLITE_BUSY if busy else sqlite3.SQLITE_ERROR
+        assert caught.value.sqlite_errorcode & 0xFF == expected
+        return caught.value
+    finally:
+        other.close()
+        holder.close()
+
+
+def _dbapi_error(tmp_path: Path, *, busy: bool = True) -> OperationalError:
+    return OperationalError("SELECT secret", {"p": "/secret/db.sqlite"},
+                            _sqlite_error(tmp_path, busy=busy))
+
+
+@pytest.mark.anyio
+async def test_transient_sqlite_read_error_recovers_without_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    h = Harness(tmp_path)
+    manager, _ = runtime(h)
+    real = jobs.claimable_queued_jobs
+    failed, calls = asyncio.Event(), 0
+    error = _dbapi_error(tmp_path)
+
+    async def flaky(session: AsyncSession, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            failed.set()
+            raise error
+        return await real(session, **kwargs)
+
+    real_run = manager._run_collection
+    runs = 0
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal runs
+        runs += 1
+        return await real_run(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_run_collection", counted)
+    monkeypatch.setattr(jobs, "claimable_queued_jobs", flaky)
+    caplog.set_level(logging.WARNING, logger="app.services.queue_manager")
+    try:
+        await seed(h, [child(2)])
+        await manager.start()
+        await asyncio.wait_for(failed.wait(), 5)
+        done = await terminal(h)
+        await manager.wait_for_attempt("parent", retrieve_outcome=True)
+        assert done.status == "completed"
+        assert runs == 1 and calls >= 2  # failed read, then dispatched exactly once
+        assert set(h.adapters.urls) == {"https://example.com/2"}
+        assert manager._loop_task is not None and not manager._loop_task.done()
+        assert [r.getMessage() for r in caplog.records] == [
+            "Queue candidate read hit a temporary SQLite lock; "
+            "retrying after the poll interval"]
+        assert all(r.exc_info is None for r in caplog.records)
+        assert "secret" not in caplog.text and "busy.db" not in caplog.text
+    finally:
+        await manager.stop()
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_persistent_transient_error_backs_off_and_stops_promptly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(tmp_path)
+    manager = QueueManager(
+        session_factory=h.sessions,
+        deps=RunnerDeps(h.sessions, h.adapters, h.adapters, h.storage, RecordingBus(), 0),
+        collection_deps=h.deps, concurrency=1, poll_interval_seconds=30.0,
+    )
+    calls, first = 0, asyncio.Event()
+    error = _dbapi_error(tmp_path)
+
+    async def always(session: AsyncSession, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        first.set()
+        raise error
+
+    monkeypatch.setattr(jobs, "claimable_queued_jobs", always)
+    try:
+        await manager.start()
+        await asyncio.wait_for(first.wait(), 5)
+        for _ in range(20):  # enqueue wakeups must not shorten the failed-pass wait
+            manager.notify()
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        assert calls == 1
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.wait_for(manager.stop(), 5)
+        assert loop.time() - started < 2  # far below the 30 s poll interval
+        assert calls == 1 and manager._loop_task is None
+    finally:
+        await manager.stop()
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["other_sqlite_code", "non_sqlite", "programming"])
+async def test_unexpected_read_error_still_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    h = Harness(tmp_path)
+    manager, _ = runtime(h)
+    errors: dict[str, Exception] = {
+        "other_sqlite_code": _dbapi_error(tmp_path, busy=False),
+        "non_sqlite": OperationalError("SELECT 1", {}, Exception("boom")),
+        "programming": RuntimeError("bug"),
+    }
+    expected = type(errors[kind])
+
+    async def broken(session: AsyncSession, **kwargs: Any) -> Any:
+        raise errors[kind]
+
+    monkeypatch.setattr(jobs, "claimable_queued_jobs", broken)
+    try:
+        with pytest.raises(expected):
+            await manager._claim_and_run()
+        await manager.start()
+        assert manager._loop_task is not None
+        with pytest.raises(expected):
+            await asyncio.wait_for(manager._loop_task, 5)
+    finally:
+        with suppress(expected):  # stop() re-raises the failed loop's error
+            await manager.stop()
         await h.engine.dispose()

@@ -579,6 +579,8 @@ The QueueManager:
 5. emits Activity events,
 6. continues checking for queued work.
 
+If reading queue candidates hits a temporary SQLite `BUSY`/`LOCKED` error, the dispatcher logs a fixed message without SQL, parameters or paths, waits one poll interval (enqueue wakeups do not shorten it; stop interrupts it) and tries again without a restart. Other errors are not recovered here.
+
 A simple `asyncio.Semaphore` or equivalent may enforce maximum concurrent jobs.
 
 Default concurrency should be conservative.

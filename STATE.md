@@ -8,7 +8,7 @@
 ## Sıradaki iş
 - M7-PlexLayout kapandı; kapsamda plansız v0.1 zorunluluğu yok. Önceki homelab Compose/Plex smoke PASS; kullanıcı Unicode düzeltmesinde otomatik testi yeterli buldu. Should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
 - M6.7 kapandı: kullanıcı Compose kapak 3/3; Clear History 23 kayıt, Library korundu; plansız v0.1 zorunluluğu yok. Should-fix: ARCH §14 eski yalnız-etiket tekrar denemesi.
-- v0.1 arayüz paketi (ARCH §59.10): UI-AUDIO-SOURCE kapandı (2 Aralık homelab Compose 3/3 PASS). UI-HISTORY-ROW ve UI-QUEUE-ACTIVE-DETAIL uygulandı; SPEC §17 tarih/rozet girişi should-fix. UI-ACTIVITY-TAG-PROGRESS uygulandı; gerçek SSE canlı teslim + replay birleşik testi should-fix. Sırada ARCH §59.11 odaklı güvenlik turu; paket kabulü için toplu Compose smoke bekliyor.
+- v0.1 UI (§59.10) uygulandı; Audio Source Compose 3/3 PASS. Should-fix: SPEC §17 tarih/rozet ve SSE replay testi. SEC-AUDIT: doğrulanmış sürüm engeli yok; takip FFmpeg girdi sınırı, analiz iptali ve sessiz staging temizliği. SEC-04a uygulandı; Compose kapanış smoke'u, ardından §59.12 tam gate ve toplu kabul.
 - Toplu Compose smoke bekliyor: menüsüz algılama/rozet, URL tıklamada tümünü seçme, yapıştırma/Analyze; YouTube Music Audio varsayılanı, Video/kalite geçişi ve yeniden analiz; History tarih-saati (UTC dışı), kesin alan adı rozeti ve kesintisiz sıra; Queue tek açık kart, History paneli ve odak; Activity tekil/koleksiyon doğru yazma satırı, parça numarası, tekrar yok, WAV'da satır yok.
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.
@@ -39,7 +39,7 @@
 - UI-MEDIA-KIND should-fix: tekil YouTube Music URL + null hint isteği ve iki ses akışında variant seçimi/sıfırlama testleri.
 - Kullanıcı Compose smoke PASS (28 Kasım): Preview/kalite 1080×1920; çoklu History/Activity, Retry ve üst panel kapatma. Test takibi: yalnız canlı Activity olayı ve Retry'a uygun toplu fixture.
 - network_error/Deno bağı kanıtsız. Analiz +25/hepsi v0.2. Should-fix M6.5-UI-Errors: Queue detayında çocuk hata metni için doğrudan test.
-- Fedora Python 3.14: child storage pidfd testi düzeltme diff'inde geçti; full gate çalışmadı.
+- Fedora Python 3.14: child storage pidfd hedefli test geçti. SEC-04a should-fix: gerçek async SQLite kilit testi, genişletilmiş/LOCKED kod testi, sıfır/negatif yoklama ayarında pozitif hata beklemesi.
 - should-fix: child Skip Existing Activity uyarısı yok; ayrı lifecycle/transaction işi. Queue satırsız kayıp Retry yanıtı + polling testi açık.
 - should-fix: modelsiz implement resume CLI hatasının belgelenmesi ve izleyici partial-line testinin deterministikliği açık; restart/model reload ve farklı-rol resume izolasyonu kanıtsız.
 - should-fix: lead.md eski bootstrap referansı.

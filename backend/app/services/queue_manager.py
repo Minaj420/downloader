@@ -7,6 +7,7 @@ concurrency and runs them. Restart recovery marks previously active jobs as
 """
 
 import asyncio
+import logging
 import threading
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
@@ -14,6 +15,7 @@ from typing import Any
 from weakref import WeakValueDictionary
 
 from sqlalchemy import or_, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.jobs import ACTIVE_JOB_STATUSES
@@ -31,6 +33,16 @@ from app.services.job_runner import ProcessRegistry, RunnerDeps, run_download_jo
 from app.utils.processes import ensure_process_terminated
 
 _CANCEL_GRACE_SECONDS = 5.0
+_SQLITE_BUSY = 5
+_SQLITE_LOCKED = 6
+
+logger = logging.getLogger(__name__)
+
+
+def _is_temporary_sqlite_error(exc: OperationalError) -> bool:
+    """Only SQLITE_BUSY/SQLITE_LOCKED, primary or extended (low byte)."""
+    code = getattr(exc.orig, "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 0xFF) in {_SQLITE_BUSY, _SQLITE_LOCKED}
 
 
 class QueueManager:
@@ -317,13 +329,24 @@ class QueueManager:
     async def _loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                await self._claim_and_run()
+                read_failed = await self._claim_and_run()
             except Exception:
                 if self._stop_event.is_set():
                     break
                 raise
             if self._stop_event.is_set():
                 break
+            if read_failed:
+                # Failed pass: full poll interval, enqueue wakeups do not
+                # shorten it; stop ends it at once. The next pass re-reads the DB.
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(), timeout=self._poll_interval
+                    )
+                except TimeoutError:
+                    pass
+                self._wake_event.clear()
+                continue
             try:
                 await asyncio.wait_for(
                     self._wake_event.wait(), timeout=self._poll_interval
@@ -332,22 +355,34 @@ class QueueManager:
                 pass
             self._wake_event.clear()
 
-    async def _claim_and_run(self) -> None:
+    async def _claim_and_run(self) -> bool:
+        """One dispatch pass; True only when the candidate read hit a temporary
+        SQLite BUSY/LOCKED error (nothing was registered, the loop backs off)."""
         if self._stop_event.is_set():
-            return
+            return False
         self._tasks = {job_id: task for job_id, task in self._tasks.items() if not task.done()}
         available = self._concurrency - len(self._tasks)
         if available <= 0:
-            return
-        async with self._session_factory() as session:
-            if self._collection_deps is None:
-                # Direct legacy/test runtimes remain single-only; filter BEFORE
-                # LIMIT rather than starving their supported execution path.
-                queued = await job_repo.claimable_queued_jobs(
-                    session, limit=available, include_collections=False,
-                )
-            else:
-                queued = await job_repo.claimable_queued_jobs(session, limit=available)
+            return False
+        try:
+            async with self._session_factory() as session:
+                if self._collection_deps is None:
+                    # Direct legacy/test runtimes remain single-only; filter BEFORE
+                    # LIMIT rather than starving their supported execution path.
+                    queued = await job_repo.claimable_queued_jobs(
+                        session, limit=available, include_collections=False,
+                    )
+                else:
+                    queued = await job_repo.claimable_queued_jobs(session, limit=available)
+        except OperationalError as exc:
+            if not _is_temporary_sqlite_error(exc):
+                raise
+            # Fixed text only: no SQL, parameters, URLs or database paths.
+            logger.warning(
+                "Queue candidate read hit a temporary SQLite lock; "
+                "retrying after the poll interval"
+            )
+            return True
         for record in queued:
             if record.id in self._tasks or self._stop_event.is_set():
                 continue
@@ -379,6 +414,7 @@ class QueueManager:
                 ),
                 name=f"job-{record.id}",
             )
+        return False
 
     async def _run_collection(
         self, job_id: str, owner_id: str, cancel_event: asyncio.Event,
