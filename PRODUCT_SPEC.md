@@ -195,7 +195,7 @@ Detected platform: SoundCloud
 
 **Platform icons (approved for v0.1, timing: ARCHITECTURE §59 plan item 5; implemented in the Media Preview badge).**
 - Source (user-approved): the 10 Simple Icons SVGs from https://simpleicons.org, copied as local frontend assets (`frontend/src/assets/platforms`; no CDN, no dependency).
-- License/trademark verification: deferred by the user; it has not been done and no verification is claimed.
+- Attribution and licenses: see [NOTICE](NOTICE). Platform names and logos are trademarks of their respective owners, used for identification only, with no endorsement (no legal clearance is claimed).
 - Display: the icon is decorative and sits beside the visible platform label, shown white on the existing blue badge. `check:contrast` does not directly cover this icon/badge pair. Shorts use YouTube; unknown/Other stay text only; an icon is never the only semantic carrier of the platform (the text label stays).
 
 ---

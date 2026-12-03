@@ -2,6 +2,7 @@
 name = "downloader-backend"
 version = "0.1.0"
 description = "Downloader backend — FastAPI + SQLAlchemy 2 + SQLite"
+license = "GPL-3.0-or-later"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
@@ -24,7 +25,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

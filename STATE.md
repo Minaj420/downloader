@@ -15,7 +15,7 @@
 - M6.9 yalnız seçim ekranından kullanıcı isterse; MB/CAA aday, hak/API/embed koşulları o işte netleşecek.
 - Mutagen lisansı kişisel kullanıma engel değil; dağıtım uyumu notu sürer. M9 kalite/boyut bekler.
 - S2 v0.1 sonrası. Q3b-2/3c `Already exists` de v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında; katalog eşleşmesi (SPEC §16) gerekirse önce koleksiyonlarda.
-- M6.5 platform ikonları: YouTube Music/Shorts görsel PASS, Other yalnız otomatik test. Lisans/marka doğrulaması ertelendi.
+- M6.5 platform ikonları: YouTube Music/Shorts görsel PASS, Other yalnız otomatik test.
 ## Açık bulgular
 - M7-PlexLayout should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
 - M6.7 should-fix: ARCH §14 eski yalnız-etiket tekrar denemesi.
