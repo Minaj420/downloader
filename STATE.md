@@ -9,7 +9,7 @@
 ## Sıradaki iş
 - v0.1 kapandı (`v0.1.0`): son gate 8/8, kullanıcı Docker Compose kabulü 5/5 PASS; plansız v0.1 zorunluluğu saptanmadı.
 - **OPS-CI kapandı:** 2026-12-03 GitHub-hosted Linux push koşusu PASS: Python 3.12 backend ve Node 24 frontend. PR tetiklemesi ayrıca denenmedi.
-- OPS-YTDLP-PIN: yeni Compose imajı derlendi, başladı ve `yt-dlp` 2026.11.23 doğrulandı; gerçek kaynakla analiz/indirme denenmedi, kullanıcı bu işe özel commit istisnası verdi.
+- **OPS-YTDLP-PIN kapandı:** Compose imajı derlendi ve başladı; `yt-dlp` 2026.11.23 doğrulandı. Kullanıcı gerçek kaynaktan tek parça indirme denemesini PASS bildirdi.
 - Paralel: normal kullanımda takılınan yerler v0.2 kapsamı için not edilir. Diğer adaylar: non-root container ve v0.2 kapsamı.
 - **Library → Dosyayı indir (v0.2, onaysız öneri; M8'den ayrı):** App Library veya Plex'te kayıtlı tek parçayı tarayıcıdan olduğu gibi indir; yeniden dönüştürme, sunucuda ek kopya ve albüm ZIP'i ilk kapsamın dışında.
 ## Açık kararlar
