@@ -83,6 +83,11 @@ yüklenir; mevcut oturum reload olmuş sayılmaz.
    tek mesajda topla. Bağlı düşük riskli işler tek işte birleştirilebilir.
    Yeni kalıcı alan ekleyen işte ilk talimat "Düzeltme öncesi etki analizi (KARAR)"
    listesini de içerir.
+   **Refaktör (KARAR):** Lead, ancak mevcut işi anlamayı, test etmeyi veya incelemeyi
+   somut olarak kolaylaştırıyorsa küçük ve davranışı koruyan refaktörü iş başında görev
+   kapsamına alabilir. Yalnız dosya büyük ya da zaten değişiyor diye refaktör yapılmaz;
+   ayrı refaktör işi veya zorunluluk yoktur. Hedefli testlerle davranış korunumu
+   doğrulanır; refaktör asıl değişiklikten incelemede ayırt edilemiyorsa kapsam daraltılır.
 4. Lead her iş başında **“Uygulayıcı: Sonnet/Opus; gerekçe...”** der; küçük/büyük
    sınıfı ve kısa nedeni de tek satırda ekler ("Küçük iş yolu (KARAR)"). Varsayılan
    uygulayıcı aynı ince adapter üzerinden Sonnet'tir: sınırları net olağan muhakeme.
