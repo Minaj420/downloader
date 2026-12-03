@@ -469,3 +469,5 @@ dev satıra sıkıştırmak yerine sınıflandırma/karar için dur. Yeni journa
 Yeni smoke/kapanış anlatıları ARCHITECTURE.md'ye yazılmaz; aktif durum STATE.md'de, iş geçmişi mevcut kısa commit gövdesinde kalır.
 
 Dar istisna (kullanıcı onaylı, DOCS-ARCH-SPLIT): yalnız §59 M0–M4 mevcut içeriğinin `docs/design/M0-M4.md` dosyasına tek seferlik taşınması history dosyası yasağının dışındadır; başka milestone veya düzenli geçmiş kaydı için emsal/izin değildir.
+
+Dar istisna (kullanıcı onaylı, DOCS-ARCH-SPLIT-M5): yalnız §59 M5 mevcut içeriğinin `docs/design/M5.md` dosyasına tek seferlik taşınması history dosyası yasağının dışındadır; başka milestone veya günlük için yetki yoktur.
