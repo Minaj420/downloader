@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
+import { version } from "../package.json";
 import { BackendStatus } from "../src/components/BackendStatus";
 
 function renderStatus() {
@@ -29,6 +30,8 @@ describe("BackendStatus", () => {
     renderStatus();
 
     expect(await screen.findByText("Backend online")).toBeInTheDocument();
+    expect(screen.getByText(`v${version}`)).toBeInTheDocument();
+    expect(screen.getByTitle("Frontend app version")).toHaveTextContent(`v${version}`);
   });
 
   it("shows offline when the health endpoint fails", async () => {
@@ -40,5 +43,6 @@ describe("BackendStatus", () => {
     renderStatus();
 
     expect(await screen.findByText("Backend offline")).toBeInTheDocument();
+    expect(screen.getByText(`v${version}`)).toBeInTheDocument();
   });
 });

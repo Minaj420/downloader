@@ -1,3 +1,4 @@
+import { version } from "../../package.json";
 import { useHealth } from "../api/health";
 
 export function BackendStatus() {
@@ -11,6 +12,7 @@ export function BackendStatus() {
     <div className="backend-status" title="GET /api/v1/health">
       <span className={`status-dot ${dotClass}`} aria-hidden="true" />
       <span>{label}</span>
+      <span title="Frontend app version">{`v${version}`}</span>
     </div>
   );
 }
