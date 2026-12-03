@@ -130,6 +130,25 @@ Kota/provider/kimlik hatasında tekrar veya sessiz model fallback yok. İzin red
 başka rol/yolla aşma. Kapsam dışı ihtiyaç, beklenmeyen git değişikliği, etkileşimli
 onay ve çözülemeyen must-fix durma nedenidir. Durma, WIP korumasını engellemez.
 
+## Sürüm yönetimi (KARAR)
+
+Kullanıcı kararıdır; yetkili tek kaynak burasıdır. Bu bölüm yeni gate, komut, izin,
+otomasyon veya Git işlemi eklemez.
+
+- Commit, push ve tag ayrı işlemlerdir. İş commit'leri normal akışta atılır; push yalnız
+  açık kullanıcı talebiyle yapılır. Doküman, STATE veya CI değişikliği tek başına sürüm
+  artırmaz.
+- Lead, kullanıcıyı etkileyen tamamlanmış düzeltmeleri son yayımlanan sürüme göre değerlendirir.
+  Uygun olanları v0.1.1 gibi bir bakım sürümünde birleştirmeyi ya da acil bir düzeltmeyi tek
+  başına yayımlamayı önerir. Sabit commit sayısı yoktur.
+- Yeni özellik sürümünün (örneğin v0.2.0) kapsamını kullanıcı onaylar. Lead yayıma hazır
+  commit'i, kısa değişiklik listesini ve mevcut doğrulama sonuçlarını sunar.
+- Tag oluşturma ve yayımlama kullanıcı onayıyla yapılır; push her durumda açık kullanıcı
+  talebiyle yapılır. Yayımlanmış tag taşınmaz.
+- STATE yalnız aktif sürüm adayını/engelini tutar; geçmiş sürüm dökümü içermez.
+- Main yeni sürüm işi içeriyorsa bakım etiketi rastgele HEAD üzerine konmaz. Ayrı bir bakım
+  hazırlığı gerekirse lead bunu önerir; dal önceden açılmaz.
+
 ## Kullanıcı onaylı ek düzeltme turu (KARAR)
 
 Kullanıcı kararıdır; yetkili tek kaynak burasıdır. Varsayılan değişmez: iş başına tek
