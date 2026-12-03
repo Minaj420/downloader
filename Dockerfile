@@ -31,7 +31,7 @@ COPY backend/migrations ./migrations
 # https://github.com/yt-dlp/yt-dlp/wiki/EJS
 COPY --from=denoland/deno:bin-2.9.8 /deno /usr/local/bin/deno
 
-RUN pip install --no-cache-dir . && pip install --no-cache-dir "yt-dlp[default]"
+RUN pip install --no-cache-dir . && pip install --no-cache-dir "yt-dlp[default]==2026.11.23"
 
 # Fail the build early if a runtime piece is missing.
 RUN deno --version \

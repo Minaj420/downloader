@@ -8,7 +8,8 @@
 ## Sıradaki iş
 - v0.1 kapandı (`v0.1.0`): son gate 8/8, kullanıcı Docker Compose kabulü 5/5 PASS; plansız v0.1 zorunluluğu saptanmadı.
 - **OPS-CI kapandı:** 2026-12-03 GitHub-hosted Linux push koşusu PASS: Python 3.12 backend ve Node 24 frontend. PR tetiklemesi ayrıca denenmedi.
-- Paralel: normal kullanımda takılınan yerler v0.2 kapsamı için not edilir. Onay bekleyen diğer adaylar: non-root container, yt-dlp sabitleme ve v0.2 kapsamı.
+- OPS-YTDLP-PIN: yeni Compose imajı derlendi, başladı ve `yt-dlp` 2026.11.23 doğrulandı; gerçek kaynakla analiz/indirme denenmedi, kullanıcı bu işe özel commit istisnası verdi.
+- Paralel: normal kullanımda takılınan yerler v0.2 kapsamı için not edilir. Diğer adaylar: non-root container ve v0.2 kapsamı.
 - **Library → Dosyayı indir (v0.2, onaysız öneri; M8'den ayrı):** App Library veya Plex'te kayıtlı tek parçayı tarayıcıdan olduğu gibi indir; yeniden dönüştürme, sunucuda ek kopya ve albüm ZIP'i ilk kapsamın dışında.
 ## Açık kararlar
 - M6.6 güvenilir albüm grubu/ön hazırlık ve çoklu album_artists klasör değeri; M6.7 cover.jpg seçimi açık.
@@ -46,7 +47,7 @@
 - should-fix: geniş git diff/log izinleri --output seçeneğini dışlamıyor; yalnız salt-okunur biçimler kullanılır, config bakımı ayrı.
 - gh PR wildcard'ları repo/hedef/body-file sınırını sağlamaz; açık repo/base/head ve düz metin body kullanılmalı.
 - Canlı slash yüklenmesi ve tüm ask/deny/yol dışı izin sınırları doğrulanmış değil.
-- Teknik takip: non-root UID/GID→M7/S1 ayrı Opus işi; yt-dlp sabitleme.
+- Teknik takip: non-root UID/GID→M7/S1 ayrı Opus işi.
 ## Son gate
 - 2026-12-03 v0.1 son gate 8/8 PASS, yerel Linux: backend pytest 4006 geçti/3 atlandı/5 uyarı; frontend 492 test, kontrast 20/20. Compose kabulü ayrı.
 ## Bilinen riskler
@@ -68,7 +69,7 @@
   Kaynak etiketi doğrulanmaz; timeout 3600 sn. Bozuk profil DTO/SSE'yi bozabilir; sessiz Original fallback yok.
 - Gerçek ağ/container kurtarma denendi; collection remux ve dönüşüm iptali kullanıcı smoke'unda denenmedi.
 - M6.2 containment planlama anında; nested yazmadan önce writer kök/parent doğrulamalı;
-  root içi symlink davranışı TOCTOU koruması değil. Container root, yt-dlp pinsiz; hard link gerekli.
+  root içi symlink davranışı TOCTOU koruması değil. Container root; hard link gerekli.
 - Claude izinleri OS sandbox değil; built-in plugin'ler kalır, log kaynak metni içerebilir;
   izleyiciyi kapatmak işi durdurmaz, ana çağrı açık kalmalı.
 - Accepted: Delete File stat/unlink penceresi, bazı terminal parent retryable alanları,

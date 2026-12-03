@@ -15,6 +15,7 @@ import pytest
 
 DOCKERFILE = Path(__file__).resolve().parents[2] / "Dockerfile"
 DENO_COPY = "COPY --from=denoland/deno:bin-2.9.8 /deno /usr/local/bin/deno"
+YTDLP_INSTALL = 'pip install --no-cache-dir "yt-dlp[default]==2026.11.23"'
 
 
 def _stages(text: str) -> dict[str, str]:
@@ -56,7 +57,7 @@ def test_runtime_copies_pinned_official_deno_binary_onto_path(
 
 
 def test_runtime_installs_ytdlp_default_extra_quoted(runtime_stage: str) -> None:
-    assert 'pip install --no-cache-dir "yt-dlp[default]"' in runtime_stage
+    assert YTDLP_INSTALL in runtime_stage
     assert not re.search(r"pip install --no-cache-dir yt-dlp(\s|$)", runtime_stage)
 
 
@@ -83,7 +84,7 @@ def test_build_runs_version_checks_fail_fast(runtime_stage: str) -> None:
     assert "&& python -c" in run
     # The checks run after both the Deno copy and the pip install.
     assert runtime_stage.index(DENO_COPY) < runtime_stage.index(run)
-    assert runtime_stage.index('"yt-dlp[default]"') < runtime_stage.index(run)
+    assert runtime_stage.index(YTDLP_INSTALL) < runtime_stage.index(run)
 
 
 def _metadata_snippet(runtime_stage: str) -> str:
