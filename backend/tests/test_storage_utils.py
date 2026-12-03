@@ -727,10 +727,20 @@ class TestDeleteRootTrust:
         target.write_text("media")
 
         # Replace the root directory itself with a fresh one: the
-        # per-operation identity check must refuse.
-        shutil.rmtree(tmp_path / "library")
-        (tmp_path / "library" / "video").mkdir(parents=True, exist_ok=True)
-        (tmp_path / "library" / "video" / "Clip.mp4").write_text("impostor")
+        # per-operation identity check must refuse. The original root is
+        # renamed aside and kept alive so its inode cannot be reused by
+        # the replacement.
+        original_root = tmp_path / "library"
+        original_stat = original_root.stat()
+        moved_root = tmp_path / "library-original"
+        original_root.rename(moved_root)
+        (original_root / "video").mkdir(parents=True)
+        (original_root / "video" / "Clip.mp4").write_text("impostor")
+        new_stat = original_root.stat()
+        assert (original_stat.st_dev, original_stat.st_ino) != (
+            new_stat.st_dev,
+            new_stat.st_ino,
+        )
 
         with pytest.raises(StoragePathError):
             storage.prepare_media_file("app_library", "video/Clip.mp4")
