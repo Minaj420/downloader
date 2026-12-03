@@ -467,3 +467,5 @@ Lead ve bağımsız reviewer (saf karar kaydı istisnasında yalnız lead) her k
 Read ile satır sayısı ve güncelliği için kontrol eder; sığmazsa canlı bulguyu silmek veya
 dev satıra sıkıştırmak yerine sınıflandırma/karar için dur. Yeni journal/backlog/history dosyası ve kalıcı sayaç yoktur. Yalnız lead yazar.
 Yeni smoke/kapanış anlatıları ARCHITECTURE.md'ye yazılmaz; aktif durum STATE.md'de, iş geçmişi mevcut kısa commit gövdesinde kalır.
+
+Dar istisna (kullanıcı onaylı, DOCS-ARCH-SPLIT): yalnız §59 M0–M4 mevcut içeriğinin `docs/design/M0-M4.md` dosyasına tek seferlik taşınması history dosyası yasağının dışındadır; başka milestone veya düzenli geçmiş kaydı için emsal/izin değildir.

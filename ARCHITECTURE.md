@@ -2083,56 +2083,7 @@ The architectural foundation must nevertheless allow those features to be added 
 
 Recommended order:
 
-## Milestone 0 — Foundation
-
-- repository scaffolding
-- backend application
-- frontend application
-- Docker build
-- SQLite
-- migrations
-- health endpoint
-- quality tooling
-
-## Milestone 1 — Analysis
-
-- URL form
-- Auto Select
-- yt-dlp analysis adapter
-- normalized metadata
-- normalized formats
-- analysis session persistence
-- error handling
-
-## Milestone 2 — First Download
-
-- job creation
-- persistent queue
-- one active download
-- App Library
-- progress
-- cancellation
-- Activity events
-
-## Milestone 3 — Library
-
-- Library page
-- media details
-- sizes
-- dates
-- paths
-- Remove from Library
-- Delete File
-
-## Milestone 4 — Queue Hardening
-
-- configured concurrency
-- retry
-- restart handling
-- multiple queued jobs
-- failure states
-
-Historical scope note: M4 covered the backend (jobs API, concurrency, retry, restart handling) only. The Queue frontend plan mapping was skipped, so the Queue page stayed a placeholder after M4; this is not frontend-completed work. The Queue page was delivered later in M6-Q Q1 (current status: STATE.md). The gap is assigned to M6-Q below.
+Milestones 0–4 (historical delivery scope, not a current requirement): [docs/design/M0-M4.md](docs/design/M0-M4.md).
 
 ## Milestone 5 — Playlist / Album
 
