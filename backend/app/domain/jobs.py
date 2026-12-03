@@ -101,7 +101,7 @@ _MESSAGES_BY_CODE: dict[JobErrorCode, str] = {
     ),
     JobErrorCode.DESTINATION_UNAVAILABLE: (
         "The selected Plex folder is not available. It must be configured and "
-        "writable when Downloader starts; check the mount and restart Downloader."
+        "writable when Subtract starts; check the mount and restart Subtract."
     ),
     JobErrorCode.INVALID_SELECTION: (
         "Select 1 to 200 distinct available items from this analysis snapshot."
