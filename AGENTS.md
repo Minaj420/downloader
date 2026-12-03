@@ -46,6 +46,7 @@ then `/devam-claude`; back with `/normal-mod`). Rules in `docs/WORKFLOW.md`.
 - Out of scope as attackers: anyone with shell access to the host or container, write access to mounted folders (staging, Library, Plex), or the ability to race the application's own filesystem operations (TOCTOU swaps, symlink planting). Such a person can already change or delete those files directly. Findings that require them are recorded as accepted risks, not fixed.
 - When a decision is needed from the user, ask in plain Turkish, list the options, and recommend the simplest one that works.
 - Review: a finding blocks a commit only if it states a concrete trigger under the threat model: who or what causes it (the owner's normal use, a source/URL, a restart, a crash, a full disk). Without a realistic trigger it is a should-fix or an accepted risk.
+- Before adding a new safeguard or test for a rare edge case, identify in the task brief a realistic trigger under the existing threat model, potential user harm, and why a simpler approach is insufficient. Do not add new mechanisms for low-likelihood, low-impact cases. For data loss, silent corruption, or path escape, a credible trigger is enough; do not wait for a real-world failure.
 
 ## Deployment intent
 
