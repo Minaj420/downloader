@@ -3,16 +3,16 @@
 - Mod: Normal; Claude-only döneminden bekleyen GPT incelemesi kapandı.
 - Lead/reviewer/implementer tanımı GPT‑6.2 Sol (implementer pasif); Luna/Claude değişmedi. ARCH-A tamam: smoke/kapanış STATE'te; ARCH bayat durumları güncellenir, karar çatışmasında durulur.
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
-- OPS-RESTORE: 2026-12-03 kullanıcı smoke'u PASS; iki izole Compose ortamında aynı v0.1.0 imajıyla örnek yedekten geçmiş, katalog ve dosya doğrulandı. Canlı yedek/Plex, sürümler arası dönüş ve kesilmiş işler denenmedi.
 - DOCS-ARCH-SPLIT: §59 M0–M5 tarihçesi ayrıldı; kalan milestone ve kararlar için genişletme onayı yok.
 - Bekleyen toplu Compose smoke (Subtract marka işleri): Masaüstü/dar ekranda üst logo oranı ve menü/durum taşması; sekme ikonu ve başlığı, API docs başlığı ve Plex uyarısında Subtract adı.
 ## Sıradaki iş
 - v0.1 kapandı (`v0.1.0`): son gate 8/8, kullanıcı Docker Compose kabulü 5/5 PASS; plansız v0.1 zorunluluğu saptanmadı.
 - **OPS-CI kapandı:** 2026-12-03 GitHub-hosted Linux push koşusu PASS: Python 3.12 backend ve Node 24 frontend. PR tetiklemesi ayrıca denenmedi.
 - **OPS-YTDLP-PIN kapandı:** Compose imajı derlendi ve başladı; `yt-dlp` 2026.11.23 doğrulandı. Kullanıcı gerçek kaynaktan tek parça indirme denemesini PASS bildirdi.
-- Paralel: normal kullanımda takılınan yerler v0.2 kapsamı için not edilir. Adaylar: non-root UID/GID (M7/S1, ayrı Opus işi) ve v0.2 kapsamı.
+- **Operasyon ve ölçüm (planlandı, başlanmadı):** Non-root UID/GID (M7/S1, ayrı Opus işi), Python bağımlılık kilidi, `pip-audit`/`npm audit`, test kapsamı ve en yavaş testler, imaj boyutu, boşta RAM ve log büyümesi.
+- **Yedek ve yükseltme (planlandı, başlanmadı):** Gerçek homelab yedeği ve geri dönüş, yükseltme provası ve geri alma planı. OPS-RESTORE: 2026-12-03 örnek veriyle aynı v0.1.0 imajında iki izole Compose ortamında geçmiş, katalog ve dosya PASS; canlı yedek/Plex, sürümler arası dönüş ve kesilmiş işler denenmedi.
 - **RETRO-V01 (planlandı, henüz başlanmadı):** v0.1 ajan sürecini değerlendir: review'da gerçek hatalar ve gürültü, en çok kota tüketen milestone'lar, Opus seçiminin nerede gerekli olduğu.
-- **Library → Dosyayı indir (v0.2, onaysız öneri; M8'den ayrı):** App Library veya Plex'te kayıtlı tek parçayı tarayıcıdan olduğu gibi indir; yeniden dönüştürme, sunucuda ek kopya ve albüm ZIP'i ilk kapsamın dışında.
+- **Library → Dosyayı indir (v0.2, onaysız; M8'den ayrı):** App Library/Plex'ten tarayıcıya tek parça; dönüşüm, sunucuda ek kopya ve albüm ZIP'i ilk kapsama dahil değil. v0.2 kapsamı için kullanımda takılınan yerler not edilir.
 ## Açık kararlar
 - M6.6 güvenilir albüm grubu/ön hazırlık ve çoklu album_artists klasör değeri; M6.7 cover.jpg seçimi açık.
 - M6.9 yalnız seçim ekranından kullanıcı isterse; MB/CAA aday, hak/API/embed koşulları o işte netleşecek.
