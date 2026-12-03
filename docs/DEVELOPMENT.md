@@ -127,3 +127,17 @@ You can set `DOWNLOADER_BIND_ADDRESS` in a `.env` file next to `compose.yml`, op
 ## Smoke testing
 
 Most automated checks use fake binaries and fixtures. They do not prove real yt-dlp, FFmpeg/ffprobe, or network behaviour; focused real-FFmpeg/ffprobe tests in a suitable environment are separate, and are not Compose/network evidence. For a short health check and permitted real-source test note, plus the manual isolated checklist, smoke script guidance, and container runtime checks, see [SMOKE_TESTING.md](SMOKE_TESTING.md). Historical reported results are recorded in [STATE.md](../STATE.md); they are not a fresh acceptance result.
+
+## AI-assisted workflow
+
+This project is developed with Claude Code and OpenCode. Changes get an independent cross-family review. The owner accepts applicable app-affecting changes with a Docker Compose smoke test: runtime-affecting changes before the task closes, UI-only changes may be batched. Documentation-only changes do not require it. Some internal files are written in Turkish.
+
+- [AGENTS.md](../AGENTS.md): working rules for AI agents.
+- [CLAUDE.md](../CLAUDE.md): Claude Code entry point.
+- `.claude/`: Claude Code settings and mode files.
+- `.opencode/` and [opencode.json](../opencode.json): OpenCode configuration.
+- [scripts/claude-agent.sh](../scripts/claude-agent.sh), [scripts/claude-review.sh](../scripts/claude-review.sh), [scripts/claude-watch.sh](../scripts/claude-watch.sh): Claude wrapper and log watcher (logs go to ignored `tmp/claude/`).
+- [STATE.md](../STATE.md): Turkish working state.
+- [ARCHITECTURE.md](../ARCHITECTURE.md): technical architecture.
+- [PRODUCT_SPEC.md](../PRODUCT_SPEC.md): product scope.
+- [WORKFLOW.md](WORKFLOW.md): roles, task loop, review and smoke timing (Turkish).

@@ -44,6 +44,8 @@ Never use `0.0.0.0` on a network you do not fully trust. You can also set `DOWNL
 
 ## Configuration
 
+Optional: if you have no `.env` yet, run `cp .env.example .env` (template: [.env.example](.env.example)).
+
 All app settings are environment variables with the `DOWNLOADER_` prefix (defaults below are the app's own):
 
 | Variable                                       | Default        | Purpose                                   |
@@ -73,3 +75,7 @@ The Plex directories are optional mount points configured through Compose/enviro
 ## Development
 
 Setup, checks, repository layout and deployment internals: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+## License
+
+GPL-3.0-or-later; see [LICENSE](LICENSE). Third-party attributions, including Simple Icons, are listed in [NOTICE](NOTICE).
