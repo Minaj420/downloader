@@ -8,8 +8,8 @@
 ## Sıradaki iş
 - M7-PlexLayout kapandı; kapsamda plansız v0.1 zorunluluğu yok. Önceki homelab Compose/Plex smoke PASS; kullanıcı Unicode düzeltmesinde otomatik testi yeterli buldu. Should-fix: diğer iki FFmpeg timeout testinin marker yarışı ve Retry test adı.
 - M6.7 kapandı: kullanıcı Compose kapak 3/3; Clear History 23 kayıt, Library korundu; plansız v0.1 zorunluluğu yok. Should-fix: ARCH §14 eski yalnız-etiket tekrar denemesi.
-- v0.1 UI (§59.10) uygulandı; Audio Source Compose 3/3 PASS. Should-fix: SPEC §17 tarih/rozet ve SSE replay testi. SEC-AUDIT: doğrulanmış sürüm engeli yok; takip FFmpeg girdi sınırı, analiz iptali ve sessiz staging temizliği. SEC-04a kapandı: Fedora Compose indirmeler/History PASS; 3 Aralık homelab boşta temiz restart PASS. Sırada §59.12 tam gate ve toplu Compose kabulü.
-- Toplu Compose smoke bekliyor: menüsüz algılama/rozet, URL tıklamada tümünü seçme, yapıştırma/Analyze; YouTube Music Audio varsayılanı, Video/kalite geçişi ve yeniden analiz; History tarih-saati (UTC dışı), kesin alan adı rozeti ve kesintisiz sıra; Queue tek açık kart, History paneli ve odak; Activity tekil/koleksiyon doğru yazma satırı, parça numarası, tekrar yok, WAV'da satır yok.
+- v0.1 son kabul (§59.12) tamam: kullanıcı Docker Compose 5/5 PASS (New Download, YouTube Music, History, Queue, Activity); plansız v0.1 zorunluluğu saptanmadı. Sıradaki iş kullanıcı seçimine bağlı.
+- Audio Source Compose 3/3 PASS. Should-fix: SPEC §17 tarih/rozet ve SSE replay testi. SEC-AUDIT: doğrulanmış sürüm engeli yok; takip FFmpeg girdi sınırı, analiz iptali ve sessiz staging temizliği. SEC-04a kapandı: Fedora Compose indirmeler/History PASS; 3 Aralık homelab boşta temiz restart PASS.
 - Bulgu 3a kapandı: Fedora Compose ffprobe 7.1.5; tekil 720p, dikey 1080p; ağ hatalı öğe Retry ile indi (4/4), sıra korundu. Hedefli 817 PASS/1 SKIP, Ruff/mypy ve review temiz; göreli girdi testi should-fix.
 - Q3b-2 ve 3c Already exists v0.1 sonrası; güvenli numara ve çözünürlük eki kalır. Aday ve açık review bulguları `wip/already-exists` dalında.
 - M6-Q20 kapandı: Compose seçici/Ses PASS, Shorts 4/4, 1080×1920 doğrulandı; tavan dışı yedek otomatik PASS, uygun canlı kaynak yok, kullanıcı kapanışı onayladı. Katalog eşleşmesi (§16) gerekirse önce koleksiyonlarda.
@@ -49,15 +49,10 @@
 - Canlı slash yüklenmesi ve tüm ask/deny/yol dışı izin sınırları doğrulanmış değil.
 - Teknik takip: non-root UID/GID→M7/S1 ayrı Opus işi; yt-dlp sabitleme, Python3.12 CI.
 ## Son gate
-- 2026-11-28 macOS Docker Desktop/Linux VM Q3 smoke: Storage 3/3 PASS (harf duyarlı test bind'leri), API 3/3 PASS (named volume, host bind yok; kullanıcı sonucu). Homelab doğrulanmadı; fail-closed koruma desteklenen kurulumda yanlış ret verebilir.
-- 2026-11-19 kullanıcı Fedora Compose runtime6 PASS: Deno2.9.8/yt-dlp2026.10.26/EJS0.8.0 algılandı; UI video PASS.
-- Network script/Q19 son tek-satır/tekrarsız/detail≤500 PASS; eski audio restart BLOCKED sonucu aşıldı.
-- 2026-11-20 kullanıcı Compose video/Original restart PASS20s: failed, Exit0/OOMyok, shutdown, retryable, recovery.
-- 2026-11-17 kullanıcı Fedora Compose Q18 PASS: single/collection5.5s, idle0.8s, Exit0/OOMfalse, exec doğrulandı.
-- Mix4 sabit seçim/completed korundu, auto-resume yok, Retry46→48; MKV VP9/Opus200s tam decode kullanıcı PASS.
-- Host RPM Fusion FFmpeg smoke 23 PASS/0 SKIP; container libx264 ayrıca görüldü. Sonraki skip'i bildir.
-- 2026-12-02 M6.7 gate 8/8 PASS: yerel Linux 7 kontrol (frontend 427 test, kontrast 20/20); kullanıcı Linux Docker Python 3.12 tam pytest 3921 geçti/3 atlandı/4 uyarı. Compose smoke ayrı.
+- 2026-12-03 v0.1 son gate 8/8 PASS, yerel Linux: backend pytest 4006 geçti/3 atlandı/5 uyarı; frontend 492 test, kontrast 20/20. Compose kabulü ayrı.
 ## Bilinen riskler
+- Q3 depolama sınırı testi macOS Compose/Linux VM ile sınırlı; homelab'da aynı sınır testi yapılmadı, fail-closed koruma desteklenen kurulumda yanlış ret verebilir.
+- Sonraki FFmpeg smoke raporunda atlanan test varsa bildir; host sonucu container binary doğrulaması değildir.
 - Accepted: YouTube'da aynı gerçek başlık ve eksik availability yanlışlıkla elenebilir. Queue Retry hatası yüzey kaybolunca tekrar seslendirilebilir.
 - Accepted: smoke idle kontrolü atomik değil; testte başka iş başlatılmaz; kullanıcı ağ/restart kurtarma PASS.
 - Accepted: Original remux EXIT_STATUS içindeki disk/izin hatası genel uyarıda kalabilir (PRODUCT_SPEC §14).
