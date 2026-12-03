@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.domain.jobs import JobError, JobErrorCode
 from app.main import create_app
 
 INDEX_HTML = "<!doctype html><html><body>Downloader SPA</body></html>\n"
@@ -52,6 +53,24 @@ def test_unknown_api_route_returns_404(spa_client: TestClient) -> None:
     response = spa_client.get("/api/v1/does-not-exist")
 
     assert response.status_code == 404
+
+
+def test_openapi_title_is_subtract(spa_client: TestClient) -> None:
+    response = spa_client.get("/openapi.json")
+
+    assert response.status_code == 200
+    info = response.json()["info"]
+    assert info["title"] == "Subtract"
+    assert info["version"] == "0.1.0"
+
+
+def test_destination_unavailable_message_uses_subtract_branding() -> None:
+    error = JobError(JobErrorCode.DESTINATION_UNAVAILABLE)
+
+    assert error.message == (
+        "The selected Plex folder is not available. It must be configured and "
+        "writable when Subtract starts; check the mount and restart Subtract."
+    )
 
 
 def test_traversal_attempt_falls_back_to_index(spa_client: TestClient) -> None:

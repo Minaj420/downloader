@@ -95,7 +95,7 @@ def create_app(settings: Settings | None = None, analyzer: URLAnalyzer | None = 
             await queue_manager.stop()
             await app.state.engine.dispose()
 
-    app = FastAPI(title="Downloader", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Subtract", version="0.1.0", lifespan=lifespan)
 
     # The same resolved object every service above was built from; the
     # read-only Settings API reports effective values from it.

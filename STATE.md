@@ -5,7 +5,7 @@
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
 - OPS-RESTORE: 2026-12-03 kullanıcı smoke'u PASS; iki izole Compose ortamında aynı v0.1.0 imajıyla örnek yedekten geçmiş, katalog ve dosya doğrulandı. Canlı yedek/Plex, sürümler arası dönüş ve kesilmiş işler denenmedi.
 - DOCS-ARCH-SPLIT: §59 M0–M5 tarihçesi ayrıldı; kalan milestone ve kararlar için genişletme onayı yok.
-- Bekleyen toplu Compose smoke (UI-SUBTRACT-LOGO, UI-SUBTRACT-FAVICON): Masaüstü ve dar ekranda üst logo oranını, menü/durum taşmasını ve tarayıcı sekmesinde kare Subtract ikonunu doğrula.
+- Bekleyen toplu Compose smoke (Subtract marka işleri): Masaüstü/dar ekranda üst logo oranı ve menü/durum taşması; sekme ikonu ve başlığı, API docs başlığı ve Plex uyarısında Subtract adı.
 ## Sıradaki iş
 - v0.1 kapandı (`v0.1.0`): son gate 8/8, kullanıcı Docker Compose kabulü 5/5 PASS; plansız v0.1 zorunluluğu saptanmadı.
 - **OPS-CI kapandı:** 2026-12-03 GitHub-hosted Linux push koşusu PASS: Python 3.12 backend ve Node 24 frontend. PR tetiklemesi ayrıca denenmedi.
