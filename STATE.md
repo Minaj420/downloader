@@ -5,7 +5,9 @@
 - Uzlaştırma yedek dalı korunur; push yalnız açık kullanıcı talebi ve hedefle.
 ## Sıradaki iş
 - v0.1 kapandı (`v0.1.0`): son gate 8/8, kullanıcı Docker Compose kabulü 5/5 PASS; plansız v0.1 zorunluluğu saptanmadı.
-- Kullanıcı seçimi bekleniyor. Onaysız adaylar: Ops (CI, non-root container, yt-dlp sabitleme), ARCH ayrıştırması veya v0.2 kapsamı.
+- Kullanıcı kapsam onayı bekleniyor; aşağıdaki işler başlamadı. Diğer onaysız adaylar: non-root container, yt-dlp sabitleme ve v0.2 kapsamı.
+- 1. **OPS-CI (onaysız öneri):** Tek GitHub Actions workflow ile push ve PR'da mevcut komutları çalıştır: Dockerfile ile aynı Python 3.12'de backend pytest/Ruff/mypy, frontend test/lint. Yeni validator, image registry, deploy, homelab erişimi ve secret kapsam dışı.
+- 2. **DOCS-ARCH-SPLIT (onaysız öneri):** `ARCHITECTURE.md` güncel mimari referansı olarak kalsın; kararlar `docs/decisions/`, milestone tasarım ve tarihçesi `docs/design/` altında, durum `STATE.md`'de. İçerik silinmez; taşınır ve linklenir, onaylı kararlarla öneriler ayrı kalır. İlk adım yalnız kapanmış milestone tarihçesi; kalanı sonraya.
 ## Açık kararlar
 - M6.6 güvenilir albüm grubu/ön hazırlık ve çoklu album_artists klasör değeri; M6.7 cover.jpg seçimi açık.
 - M6.9 yalnız seçim ekranından kullanıcı isterse; MB/CAA aday, hak/API/embed koşulları o işte netleşecek.
