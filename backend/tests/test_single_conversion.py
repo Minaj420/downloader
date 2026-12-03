@@ -6,6 +6,7 @@ Runner-level rows are written directly as controlled records.
 """
 
 import asyncio
+import logging
 import os
 import re
 import sqlite3
@@ -19,7 +20,7 @@ from typing import Any, Never, cast
 import pytest
 from fastapi.testclient import TestClient
 from mutagen.flac import FLAC
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.config import Settings
 from app.domain.analysis import (
@@ -56,6 +57,11 @@ from app.services.storage_service import (
     StagedEditResult,
     StoragePathError,
     StorageService,
+)
+from app.services.track_artwork import (
+    COVER_PROGRESS,
+    METADATA_AND_COVER_PROGRESS,
+    METADATA_PROGRESS,
 )
 from app.utils.filenames import conflict_media_filenames
 from tests.conftest import FakeAnalyzer, build_application
@@ -991,7 +997,8 @@ async def test_single_audio_publishes_verified_tagged_copy(
     if metadata is not None:
         assert (tagged["ARTIST"], tagged["ALBUM"], tagged["TRACKNUMBER"]) == (
             ["A", "B"], ["Albüm"], ["3"])
-    assert facts.messages == ["Download started", "Finalizing", "Saved to App Library"]
+    assert facts.messages == [
+        "Download started", "Writing metadata", "Finalizing", "Saved to App Library"]
     assert facts.warnings == [] and warning_events(run) == []
     [item] = facts.items
     [media_file] = facts.files
@@ -1195,8 +1202,10 @@ async def test_repeated_task_cancellation_drains_tagging_then_propagates(
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     real_editor = job_runner._text_tag_editor
 
-    def blocking_editor(suffix: str, tags: Any, failures: Any) -> Callable[[Any], bool]:
-        edit = real_editor(suffix, tags, failures)
+    def blocking_editor(
+        suffix: str, tags: Any, failures: Any, **options: Any,
+    ) -> Callable[[Any], bool]:
+        edit = real_editor(suffix, tags, failures, **options)
 
         def wrapped(handle: Any) -> bool:
             entered.set()
@@ -1274,8 +1283,10 @@ async def test_source_swapped_during_tagging_fails_closed(
     real_editor = job_runner._text_tag_editor
     holder: list[SingleRun] = []
 
-    def swapping_editor(suffix: str, tags: Any, failures: Any) -> Callable[[Any], bool]:
-        edit = real_editor(suffix, tags, failures)
+    def swapping_editor(
+        suffix: str, tags: Any, failures: Any, **options: Any,
+    ) -> Callable[[Any], bool]:
+        edit = real_editor(suffix, tags, failures, **options)
 
         def wrapped(handle: Any) -> bool:
             staged = holder[0].staging / "job" / STAGED_FLAC
@@ -1495,6 +1506,8 @@ async def test_broken_thumbnail_publishes_prepared_target_unchanged_with_a_fixed
     [warning] = facts.warnings
     assert (warning.message, warning.details_json) == (_ARTWORK_FALLBACK_SAVED, None)
     assert "/" not in _ARTWORK_FALLBACK_SAVED and "secret" not in _ARTWORK_FALLBACK_SAVED
+    # No save started: no progress line, only the existing warning fallback.
+    assert not set(PROGRESS_LABELS) & set(facts.messages) and progress_events(run) == []
     # Written in the completion transaction and published before job.completed.
     assert warning_events(run) == [_ARTWORK_FALLBACK_SAVED]
     assert [event["event"] for event in run.bus.events][-2:] == [
@@ -1595,7 +1608,9 @@ async def test_failed_cover_embed_publishes_prepared_target_unchanged_without_te
     editors: list[Any] = []
     results: list[tuple[bool, tuple[int, int]]] = []
 
-    def cover_refusing(suffix: str, tags: Any, failures: Any, cover: Any = None) -> Any:
+    def cover_refusing(
+        suffix: str, tags: Any, failures: Any, cover: Any = None, **options: Any,
+    ) -> Any:
         editors.append(cover)
 
         def refuse(handle: Any) -> bool:
@@ -1622,6 +1637,269 @@ async def test_failed_cover_embed_publishes_prepared_target_unchanged_without_te
     assert (run.library / "audio" / f"{TITLE}.flac").read_bytes() == tiny_flac()
     assert [warning.message for warning in facts.warnings] == [_ARTWORK_FALLBACK_SAVED]
     assert warning_events(run) == [_ARTWORK_FALLBACK_SAVED]
+
+
+# --- Activity tag/cover progress (UI-ACTIVITY-TAG-PROGRESS, PRODUCT_SPEC §18) --------
+
+PROGRESS_LABELS = (METADATA_PROGRESS, COVER_PROGRESS, METADATA_AND_COVER_PROGRESS)
+
+
+def progress_events(run: SingleRun) -> list[dict[str, Any]]:
+    return [event for event in run.bus.events if event["event"] == "activity.created"
+            and event["data"]["message"] in PROGRESS_LABELS]
+
+
+async def progress_rows(run: SingleRun) -> list[ActivityEvent]:
+    async with run.sessions() as session:
+        return list((await session.scalars(select(ActivityEvent).where(
+            ActivityEvent.message.in_(PROGRESS_LABELS)).order_by(ActivityEvent.id))).all())
+
+
+async def loop_turn() -> None:
+    """One deterministic event-loop turn (no timing sleep)."""
+    turned = asyncio.get_running_loop().create_future()
+    asyncio.get_running_loop().call_soon(turned.set_result, None)
+    await turned
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("metadata, thumbnail, label", [
+    (METADATA, None, METADATA_PROGRESS),
+    (None, PNG_THUMBNAIL, COVER_PROGRESS),
+    (METADATA, PNG_THUMBNAIL, METADATA_AND_COVER_PROGRESS),
+], ids=["metadata", "cover", "both"])
+async def test_single_progress_line_is_durable_once_before_finalizing_and_terminal(
+    tmp_path: Path, metadata: SourceMetadata | None, thumbnail: bytes | None, label: str,
+) -> None:
+    run = SingleRun(tmp_path)
+    try:
+        await run.seed(FLAC_AUDIO, "a", None, metadata=metadata)
+        both(flac_download(), Thumbnails(thumbnail).install)(run)
+        await run.run()
+        facts = await run.facts()
+        rows = await progress_rows(run)
+    finally:
+        await run.engine.dispose()
+    assert facts.record.status == "completed", facts.record.error_detail
+    assert facts.messages == ["Download started", label, "Finalizing", "Saved to App Library"]
+    [row] = rows
+    assert (row.job_id, row.level, row.event_type, row.details_json) == (
+        "job", "info", "job", None)
+    # Exactly one live delivery of the committed row, before Finalizing and terminal.
+    [event] = progress_events(run)
+    assert event["id"] == row.id and event["data"]["level"] == "info"
+    messages = [e["data"]["message"] if e["event"] == "activity.created" else e["event"]
+                for e in run.bus.events]
+    assert messages.index(label) < messages.index("Finalizing") < messages.index(
+        "job.completed")
+    assert facts.warnings == []
+
+
+@pytest.mark.anyio
+async def test_single_progress_line_is_live_while_the_save_is_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release, saved = threading.Event(), threading.Event()
+    real_editor = job_runner._text_tag_editor
+
+    def holding_editor(suffix: str, tags: Any, failures: Any, cover: Any = None,
+                       *, on_save_start: Any) -> Callable[[Any], bool]:
+        def hold(work: Any) -> None:
+            on_save_start(work)
+            assert release.wait(5), "test did not release the save"
+
+        edit = real_editor(suffix, tags, failures, cover, on_save_start=hold)
+
+        def wrapped(handle: Any) -> bool:
+            try:
+                return edit(handle)
+            finally:
+                saved.set()
+
+        return wrapped
+
+    monkeypatch.setattr(job_runner, "_text_tag_editor", holding_editor)
+    run = SingleRun(tmp_path)
+    delivered = asyncio.Event()
+    real_publish = run.bus.publish
+
+    def publish(value: dict[str, Any]) -> None:
+        real_publish(value)
+        if value["event"] == "activity.created" and value["data"]["message"] in PROGRESS_LABELS:
+            delivered.set()
+
+    run.bus.publish = publish  # type: ignore[method-assign]
+    task = None
+    try:
+        await run.seed(FLAC_AUDIO, "a", None, metadata=METADATA)
+        flac_download()(run)
+        task = asyncio.create_task(run.run())
+        await asyncio.wait_for(delivered.wait(), 5)
+        # Published while the storage worker still holds the native save.
+        assert not saved.is_set() and not task.done()
+        async with run.sessions() as session:
+            committed = list((await session.scalars(
+                select(ActivityEvent.message).order_by(ActivityEvent.id))).all())
+        assert committed == ["Download started", METADATA_PROGRESS]
+        release.set()
+        await asyncio.wait_for(task, 5)
+        facts = await run.facts()
+    finally:
+        release.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await run.engine.dispose()
+    assert facts.record.status == "completed", facts.record.error_detail
+    assert facts.messages == [
+        "Download started", METADATA_PROGRESS, "Finalizing", "Saved to App Library"]
+    assert len(progress_events(run)) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["activity", "bus"])
+async def test_failed_progress_activity_never_changes_the_tagged_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    real_add = job_runner.activity.add_activity_event
+
+    async def add(session: Any, **kwargs: Any) -> Any:
+        if failure == "activity" and kwargs["message"] in PROGRESS_LABELS:
+            raise RuntimeError("database is locked")
+        return await real_add(session, **kwargs)
+
+    def prepare(run: SingleRun) -> None:
+        flac_download()(run)
+        if failure == "bus":
+            real_publish = run.bus.publish
+
+            def publish(value: dict[str, Any]) -> None:
+                if (value["event"] == "activity.created"
+                        and value["data"]["message"] in PROGRESS_LABELS):
+                    raise RuntimeError("bus down")
+                real_publish(value)
+
+            run.bus.publish = publish  # type: ignore[method-assign]
+
+    monkeypatch.setattr(job_runner.activity, "add_activity_event", add)
+    run, facts = await execute_run(
+        tmp_path, FLAC_AUDIO, "a", None, prepare=prepare, metadata=METADATA,
+    )
+    assert (facts.record.status, facts.record.final_path) == (
+        "completed", f"audio/{TITLE}.flac"), facts.record.error_detail
+    assert FLAC(run.library / "audio" / f"{TITLE}.flac")["TITLE"] == ["Şarkı"]
+    assert facts.warnings == [] and warning_events(run) == []
+    # An uncommitted line is never claimed; a committed one stays durable only.
+    assert [m for m in facts.messages if m in PROGRESS_LABELS] == (
+        [] if failure == "activity" else [METADATA_PROGRESS])
+    assert progress_events(run) == []
+    assert [m for m in facts.messages if m not in PROGRESS_LABELS] == [
+        "Download started", "Finalizing", "Saved to App Library"]
+    assert [event["event"] for event in run.bus.events][-1] == "job.completed"
+
+
+@pytest.mark.anyio
+async def test_progress_commit_failure_is_rolled_back_and_never_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    real_add = job_runner.activity.add_activity_event
+    rollbacks: list[str] = []
+
+    async def add(session: Any, **kwargs: Any) -> Any:
+        event = await real_add(session, **kwargs)  # real INSERT, flushed
+        if kwargs["message"] in PROGRESS_LABELS:
+            # Real SQLite COMMIT failure: a deferred FK violation in this
+            # transaction only; the failed COMMIT leaves the transaction open.
+            await session.execute(text("INSERT INTO progress_commit_probe VALUES (1, 2)"))
+            real_rollback = session.rollback
+
+            async def rollback() -> None:
+                rollbacks.append(kwargs["message"])
+                await real_rollback()
+
+            monkeypatch.setattr(session, "rollback", rollback)
+        return event
+
+    monkeypatch.setattr(job_runner.activity, "add_activity_event", add)
+    run = SingleRun(tmp_path)
+    try:
+        await run.seed(FLAC_AUDIO, "a", None, metadata=METADATA)
+        async with run.sessions() as session:
+            await session.execute(text(
+                "CREATE TABLE progress_commit_probe (id INTEGER PRIMARY KEY, "
+                "parent_id INTEGER REFERENCES progress_commit_probe(id) "
+                "DEFERRABLE INITIALLY DEFERRED)"))
+            await session.commit()
+        flac_download()(run)
+        with caplog.at_level(logging.WARNING, logger="app.services.track_artwork"):
+            await run.run()
+        facts = await run.facts()  # fresh session
+        rows = await progress_rows(run)
+    finally:
+        await run.engine.dispose()
+    assert rollbacks == [METADATA_PROGRESS]  # explicit rollback of the open transaction
+    assert "tag progress activity not recorded" in caplog.text
+    assert "IntegrityError" in caplog.text
+    assert rows == [] and progress_events(run) == []
+    # Normal finalization and completion follow with the verified tagged file.
+    assert (facts.record.status, facts.record.final_path) == (
+        "completed", f"audio/{TITLE}.flac"), facts.record.error_detail
+    assert FLAC(run.library / "audio" / f"{TITLE}.flac")["TITLE"] == ["Şarkı"]
+    assert facts.messages == ["Download started", "Finalizing", "Saved to App Library"]
+    assert facts.warnings == [] and warning_events(run) == []
+    assert [event["event"] for event in run.bus.events][-1] == "job.completed"
+
+
+@pytest.mark.anyio
+async def test_repeated_cancel_while_progress_drains_after_storage_discards_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    selections: list[StagedEditResult] = []
+    real_add = job_runner.activity.add_activity_event
+
+    async def add(session: Any, **kwargs: Any) -> Any:
+        if kwargs["message"] in PROGRESS_LABELS:
+            entered.set()
+            await release.wait()  # before any SQL: no writer lock is held
+        return await real_add(session, **kwargs)
+
+    def after(run: SingleRun, result: StagedEditResult | None) -> None:
+        if result is not None:
+            selections.append(result)
+        returned.set()
+
+    monkeypatch.setattr(job_runner.activity, "add_activity_event", add)
+    run = SingleRun(tmp_path)
+    task = None
+    try:
+        await run.seed(FLAC_AUDIO, "a", None, metadata=METADATA)
+        both(flac_download(), spy_tagging([], after))(run)
+        task = asyncio.create_task(run.run())
+        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(returned.wait(), 5)
+        # Storage already returned the pinned edited copy; only the watcher drains.
+        [selection] = selections
+        assert selection.edited and selection.path.exists()
+        for _ in range(3):
+            task.cancel()
+            await loop_turn()
+            assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        facts = await run.facts()
+    finally:
+        release.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await run.engine.dispose()
+    assert (facts.record.status, facts.record.error_code) == ("failed", "interrupted_by_restart")
+    assert_nothing_published(run, facts)
+    assert "Finalizing" not in facts.messages
+    assert facts.messages.count(METADATA_PROGRESS) == 1  # committed once, then cancelled
+    assert not selection.path.exists()  # own copy discarded exactly in that window
+    assert staged_names(run) == [STAGED_FLAC]
+    assert (run.staging / "job" / STAGED_FLAC).read_bytes() == tiny_flac()
 
 
 # --- plan validation before any media I/O -----------------------------------------

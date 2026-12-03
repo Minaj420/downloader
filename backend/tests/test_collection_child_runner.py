@@ -9,7 +9,7 @@ from typing import Any, BinaryIO, cast
 
 import pytest
 from mutagen.flac import FLAC
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from app.domain.jobs import CollectionProfile, JobError, JobErrorCode, JobStatus
 from app.integrations.ffmpeg import (
@@ -179,10 +179,12 @@ class Harness:
             await session.commit()
 
     async def run(self, owner_id: str = "owner", child_id: str = "child-2",
-                  committed: list[ActivityEvent] | None = None) -> ChildResult:
+                  committed: list[ActivityEvent] | None = None,
+                  publish: Callable[[ActivityEvent], None] | None = None) -> ChildResult:
         return await run_collection_child(
             "parent", owner_id, child_id, deps=self.deps, cancel_event=self.adapters.cancel,
             processes=self.processes, cancel_gate=self.gate, committed_activities=committed,
+            publish_activity=publish,
         )
 
     async def warnings(self) -> list[ActivityEvent]:
@@ -1372,6 +1374,7 @@ async def test_unsupported_content_is_published_unchanged_and_silent(
         assert not result.edited and result.path == prepared
         assert (h.storage.library_root / "audio" / "Track.m4a").read_bytes() == UNSUPPORTED_M4A
         assert committed == [] and await h.warnings() == []
+        assert await progress_facts(h) == []  # no save started: no progress line
     finally:
         await h.engine.dispose()
 
@@ -1470,9 +1473,9 @@ async def test_cancel_during_edit_drains_worker_and_publishes_nothing(
     real_editor = child_runner._text_tag_editor
 
     def blocking_editor(
-        suffix: str, tags: TextTags, failures: list[TagError],
+        suffix: str, tags: TextTags, failures: list[TagError], **options: Any,
     ) -> Callable[[BinaryIO], bool]:
-        real = real_editor(suffix, tags, failures)
+        real = real_editor(suffix, tags, failures, **options)
 
         def edit(handle: BinaryIO) -> bool:
             loop.call_soon_threadsafe(entered.set)
@@ -1802,6 +1805,7 @@ async def test_broken_child_thumbnail_publishes_prepared_target_unchanged(
         assert await warning_facts(h) == [
             ("parent", "job", child_runner._ARTWORK_FALLBACK_SAVED, {"child_id": "child-2"})]
         assert [e.id for e in committed] == [r.id for r in await h.warnings()]
+        assert await progress_facts(h) == []  # broken image: existing fallback only
     finally:
         await h.engine.dispose()
 
@@ -1818,7 +1822,8 @@ async def test_failed_child_cover_embed_publishes_prepared_target_without_text_r
         ChildThumbnails(h, monkeypatch)
         editors: list[Any] = []
 
-        def cover_refusing(suffix: str, tags: Any, failures: Any, cover: Any = None) -> Any:
+        def cover_refusing(suffix: str, tags: Any, failures: Any, cover: Any = None,
+                           **options: Any) -> Any:
             editors.append(cover)
 
             def refuse(handle: BinaryIO) -> bool:
@@ -2207,6 +2212,196 @@ async def test_caller_cancel_after_publication_is_never_suppressed(
         assert len(os.listdir(music)) == 1 and not h.processes
     finally:
         hold.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await h.engine.dispose()
+
+
+# --- Activity tag/cover progress (UI-ACTIVITY-TAG-PROGRESS, PRODUCT_SPEC §18) --------
+
+
+async def progress_facts(h: Harness) -> list[tuple[str | None, str, str, Any]]:
+    """Info rows; the child boundary writes no other info Activity."""
+    async with h.sessions() as session:
+        rows = (await session.scalars(select(ActivityEvent).where(
+            ActivityEvent.level == "info").order_by(ActivityEvent.id))).all()
+    return [(r.job_id, r.event_type, r.message, json.loads(r.details_json or "null"))
+            for r in rows]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cover, label", [
+    (False, "Writing metadata"),
+    (True, "Writing metadata and embedding cover art"),
+], ids=["metadata", "both"])
+async def test_child_progress_line_names_the_item_and_is_published_once_before_finalizing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cover: bool, label: str,
+) -> None:
+    h = Harness(tmp_path)
+    transitions = record_transitions(monkeypatch)
+    published: list[tuple[ActivityEvent, list[JobStatus]]] = []
+    try:
+        await h.seed("audio", output="flac")
+        h.adapters.source = source() | TAGGED_PROBE
+        h.adapters.convert_bytes = tiny_flac()
+        if cover:
+            ChildThumbnails(h, monkeypatch)
+        committed: list[ActivityEvent] = []
+        assert await h.run(committed=committed, publish=lambda event: published.append(
+            (event, list(transitions)))) == ChildResult.COMPLETED
+        # "Item N:" is the persisted source ordinal; the child id is in details.
+        assert await progress_facts(h) == [
+            ("parent", "job", f"Item 2: {label}", {"child_id": "child-2"})]
+        [(event, before)] = published
+        async with h.sessions() as session:
+            [row_id] = (await session.scalars(select(ActivityEvent.id).where(
+                ActivityEvent.level == "info"))).all()
+        assert (event.id, event.message) == (row_id, f"Item 2: {label}")
+        assert JobStatus.FINALIZING not in before and JobStatus.FINALIZING in transitions
+        # Never routed through the delayed warning sink.
+        assert committed == [] and await h.warnings() == []
+        if cover:
+            assert child_front_covers(h.storage.library_root / "audio" / "Track.flac") == [
+                CHILD_COVER]
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_failed_child_progress_activity_never_changes_the_tagged_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(tmp_path)
+    real_add = child_runner.activity.add_activity_event
+
+    async def add(session: Any, **kwargs: Any) -> Any:
+        if kwargs["level"] == "info":
+            raise RuntimeError("database is locked")
+        return await real_add(session, **kwargs)
+
+    monkeypatch.setattr(child_runner.activity, "add_activity_event", add)
+    published: list[ActivityEvent] = []
+    try:
+        await h.seed("audio", output="flac")
+        h.adapters.source = source() | TAGGED_PROBE
+        h.adapters.convert_bytes = tiny_flac()
+        assert await h.run(publish=published.append) == ChildResult.COMPLETED
+        published_file = h.storage.library_root / "audio" / "Track.flac"
+        assert FLAC(published_file)["TITLE"] == ["Probe Track"]
+        assert (await h.facts())[0] == "completed"
+        # Never claimed: no row, no live event, no warning.
+        assert published == [] and await progress_facts(h) == []
+        assert await h.warnings() == []
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_child_progress_commit_failure_is_rolled_back_and_never_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(tmp_path)
+    real_add = child_runner.activity.add_activity_event
+    rollbacks: list[str] = []
+
+    async def add(session: Any, **kwargs: Any) -> Any:
+        event = await real_add(session, **kwargs)  # real INSERT, flushed
+        if kwargs["level"] == "info":
+            # Real SQLite COMMIT failure: a deferred FK violation in this
+            # transaction only; the failed COMMIT leaves the transaction open.
+            await session.execute(text("INSERT INTO child_progress_probe VALUES (1, 2)"))
+            real_rollback = session.rollback
+
+            async def rollback() -> None:
+                rollbacks.append(kwargs["message"])
+                await real_rollback()
+
+            monkeypatch.setattr(session, "rollback", rollback)
+        return event
+
+    monkeypatch.setattr(child_runner.activity, "add_activity_event", add)
+    published: list[ActivityEvent] = []
+    try:
+        await h.seed("audio", output="flac")
+        async with h.sessions() as session:
+            await session.execute(text(
+                "CREATE TABLE child_progress_probe (id INTEGER PRIMARY KEY, "
+                "parent_id INTEGER REFERENCES child_progress_probe(id) "
+                "DEFERRABLE INITIALLY DEFERRED)"))
+            await session.commit()
+        h.adapters.source = source() | TAGGED_PROBE
+        h.adapters.convert_bytes = tiny_flac()
+        committed: list[ActivityEvent] = []
+        assert await h.run(committed=committed, publish=published.append) == (
+            ChildResult.COMPLETED)
+        assert rollbacks == ["Item 2: Writing metadata"]  # explicit rollback
+        # Fresh session: no progress row; no live publication; sink unchanged.
+        assert await progress_facts(h) == [] and published == []
+        assert committed == [] and await h.warnings() == []
+        # Normal finalization and completion with the verified tagged file.
+        facts = await h.facts()
+        assert facts[0] == "completed" and [c.path for c in facts[6]] == ["audio/Track.flac"]
+        assert FLAC(h.storage.library_root / "audio" / "Track.flac")["TITLE"] == [
+            "Probe Track"]
+        assert not h.processes and not (tmp_path / "staging" / "child-2").exists()
+    finally:
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_child_repeated_cancel_while_progress_drains_after_storage_discards_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = Harness(tmp_path)
+    entered, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_add = child_runner.activity.add_activity_event
+
+    async def add(session: Any, **kwargs: Any) -> Any:
+        if kwargs["level"] == "info":
+            entered.set()
+            await release.wait()  # before any SQL: no writer lock is held
+        return await real_add(session, **kwargs)
+
+    monkeypatch.setattr(child_runner.activity, "add_activity_event", add)
+    edits = spy_tagging(h, monkeypatch, lambda result: returned.set())
+    transitions = record_transitions(monkeypatch)
+    published: list[ActivityEvent] = []
+    task = None
+    try:
+        await h.seed("audio", output="flac")
+        h.adapters.source = source() | TAGGED_PROBE
+        h.adapters.convert_bytes = tiny_flac()
+        committed: list[ActivityEvent] = []
+        task = asyncio.create_task(h.run(committed=committed, publish=published.append))
+        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(returned.wait(), 5)
+        # Storage returned the pinned edited copy; only the watcher still drains.
+        [(_, _, selection)] = edits
+        assert selection.edited and selection.path.exists()
+        for _ in range(3):
+            task.cancel()
+            await loop_turn()
+            assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert not selection.path.exists()  # discarded exactly once in that window
+        assert JobStatus.FINALIZING not in transitions
+        # The committed line was published once; nothing else happened.
+        assert [event.message for event in published] == ["Item 2: Writing metadata"]
+        assert await progress_facts(h) == [
+            ("parent", "job", "Item 2: Writing metadata", {"child_id": "child-2"})]
+        assert committed == [] and await h.warnings() == []
+        assert published_files(h) == []
+        facts = await h.facts()
+        assert facts[0] == "post_processing" and facts[5] is None and facts[6] == []
+        names = staging_names(tmp_path)
+        assert not [n for n in names if n.startswith(".edit-")]
+        [prepared] = [n for n in names if n.startswith("converted-")]
+        assert (tmp_path / "staging" / "child-2" / prepared).read_bytes() == tiny_flac()
+        assert not h.processes
+    finally:
+        release.set()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
         await h.engine.dispose()

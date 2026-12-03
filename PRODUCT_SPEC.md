@@ -810,7 +810,7 @@ It should not simply dump unrestricted process output directly into the UI.
 
 Sensitive information must not be exposed through logs.
 
-**Metadata and cover-art progress labels (approved, v0.1 plan; planned, not implemented):** after M6.7 closes, the v0.1 UI package adds these Activity progress lines for a single download and for each collection child. They appear only when the step actually starts:
+**Metadata and cover-art progress labels (approved, v0.1 plan; implemented in UI-ACTIVITY-TAG-PROGRESS):** after M6.7 closes, the v0.1 UI package adds these Activity progress lines for a single download and for each collection child. They appear only when the step actually starts:
 
 - text metadata tags actually being written: `Writing metadata`;
 - cover art actually being embedded: `Embedding cover art`;
@@ -822,7 +822,7 @@ No cover-art line appears when there is no image, when an existing cover is kept
 
 For a broken or unprocessable image, the existing warning and fallback are unchanged.
 
-This is a plan record only. It does not add advanced logs, raw process output, API changes or flow changes.
+It does not add advanced logs, raw process output, API changes or flow changes.
 
 Possible transport mechanisms such as WebSocket or SSE will be determined in the technical architecture.
 

@@ -13,6 +13,7 @@ other direct errors propagate. No HTTP, no persistent state, no album
 import asyncio
 import logging
 import secrets
+import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
@@ -24,7 +25,13 @@ from app.integrations.ffmpeg import (
     FFmpegError,
     FFmpegProcessor,
 )
-from app.integrations.mutagen_tags import TagError, TagOutcome, write_tags
+from app.integrations.mutagen_tags import (
+    SaveStarted,
+    TagError,
+    TagOutcome,
+    TagWork,
+    write_tags,
+)
 from app.services.storage_service import StagedEditResult, StorageService
 from app.services.text_tags import TextTags
 
@@ -132,22 +139,39 @@ def _failed(staging_key: str, reason: str) -> CoverResult:
 
 Editor = Callable[[BinaryIO], bool]
 EditorFactory = Callable[..., Editor]
+# Async Activity writer for one fixed progress line (runner-owned transaction).
+Announce = Callable[[str], Awaitable[None]]
+
+# Fixed Activity progress labels (PRODUCT_SPEC §18).
+METADATA_PROGRESS = "Writing metadata"
+COVER_PROGRESS = "Embedding cover art"
+METADATA_AND_COVER_PROGRESS = "Writing metadata and embedding cover art"
+
+
+def progress_message(work: TagWork) -> str:
+    """The one fixed line for the native save that is starting."""
+    if work.metadata and work.cover:
+        return METADATA_AND_COVER_PROGRESS
+    return COVER_PROGRESS if work.cover else METADATA_PROGRESS
 
 
 def tag_editor(
     suffix: str, tags: TextTags | None, failures: list[TagError], cover: bytes | None = None,
+    *, on_save_start: SaveStarted | None = None,
 ) -> Editor:
     """Storage edit callback: keep the copy only when something was written.
 
     Only a typed ``TagError`` is captured (into ``failures``) and reported as
     "nothing kept", so storage still rechecks and pins the original. Genuine
-    I/O and every other error propagate unchanged.
+    I/O and every other error propagate unchanged. ``on_save_start`` is passed
+    to the writer (called on the storage worker thread just before saving).
     """
 
     def edit(candidate: BinaryIO) -> bool:
         try:
             outcome = write_tags(
                 candidate, suffix=suffix, tags=tags or TextTags(), cover=cover,
+                on_save_start=on_save_start,
             )
         except TagError as exc:
             failures.append(exc)
@@ -174,6 +198,7 @@ async def stage_tagged_copy(
     tags: TextTags | None,
     cover: bytes | None,
     make_editor: EditorFactory = tag_editor,
+    announce: Announce | None = None,
 ) -> TaggedCopy:
     """Text tags and cover on one storage-owned staged copy, verified (§14).
 
@@ -183,15 +208,107 @@ async def stage_tagged_copy(
     as a cover failure (artwork warning); without one it is a text-tag
     failure (tag warning). There is no text-only retry. Every other error
     propagates. ``make_editor`` is called as ``(suffix, tags, failures)``
-    plus ``cover=`` only when there is one.
+    plus ``cover=`` only when there is one and ``on_save_start=`` only with
+    ``announce``.
+
+    ``announce`` (PRODUCT_SPEC §18) gets the one fixed progress line when the
+    native save actually starts, while it is still in flight; it is awaited
+    before this returns or raises. Its failure is logged and changes nothing.
     """
     if tags is None and cover is None:
         return TaggedCopy(None, [], False, False)
     errors: list[TagError] = []
-    if cover is None:
-        edit = make_editor(media.suffix, tags, errors)
+    options: dict[str, Any] = {} if cover is None else {"cover": cover}
+    if announce is None:
+        edit = make_editor(media.suffix, tags, errors, **options)
+        selection = await storage.stage_edited_copy(staging_key, media, edit)
     else:
-        edit = make_editor(media.suffix, tags, errors, cover=cover)
-    selection = await storage.stage_edited_copy(staging_key, media, edit)
+        selection = await _announced_edit(
+            storage, staging_key, media,
+            lambda notify: make_editor(media.suffix, tags, errors, **options,
+                                       on_save_start=notify),
+            announce,
+        )
     failed = bool(errors)
     return TaggedCopy(selection, errors, failed and cover is None, failed and cover is not None)
+
+
+async def _announced_edit(
+    storage: StorageService,
+    staging_key: str,
+    media: Path,
+    build: Callable[[SaveStarted], Editor],
+    announce: Announce,
+) -> StagedEditResult:
+    """``stage_edited_copy`` plus an owned watcher for the save-start line.
+
+    The storage worker thread only hands the ``TagWork`` to the loop once,
+    without raising; DB and bus work happen only in the watcher on the loop.
+    The watcher is released with ``None`` once the edit returned or raised
+    (nothing announced) and is always drained, through repeated caller
+    cancellation, before this returns or raises; cancellation is re-raised
+    afterwards. A selection storage already returned is discarded exactly
+    here if the drain ends in cancellation or an error.
+    """
+    loop = asyncio.get_running_loop()
+    started: asyncio.Future[TagWork | None] = loop.create_future()
+    sent = threading.Event()
+
+    def resolve(work: TagWork | None) -> None:
+        if not started.done():
+            started.set_result(work)
+
+    def notify(work: TagWork) -> None:
+        # Storage worker thread: a one-shot, nonthrowing hand-off only.
+        if sent.is_set():
+            return
+        sent.set()
+        try:
+            loop.call_soon_threadsafe(resolve, work)
+        except RuntimeError:  # loop already closed: nothing to announce to
+            pass
+
+    async def watch() -> None:
+        work = await started
+        if work is None:
+            return
+        try:
+            await announce(progress_message(work))
+        except Exception as exc:
+            # Best effort: the tagged result, cancellation and publish are unchanged.
+            logger.warning(
+                "tag progress activity not recorded: staging_key=%s error=%s",
+                staging_key, type(exc).__name__,
+            )
+
+    watcher = loop.create_task(watch())
+    try:
+        selection = await storage.stage_edited_copy(staging_key, media, build(notify))
+    except BaseException:
+        # Storage already drained its worker and released what it produced.
+        resolve(None)
+        await _drain(watcher)
+        raise
+    # The worker's hand-off was queued before storage's completion callback,
+    # so an unresolved future here means nothing was announced.
+    resolve(None)
+    try:
+        await _drain(watcher)
+    except BaseException:
+        selection.discard()
+        raise
+    return selection
+
+
+async def _drain(task: asyncio.Task[None]) -> None:
+    """Wait for ``task`` without cancelling it; re-raise caller cancellation after."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError:
+            cancelled = True
+    if not task.cancelled():
+        task.exception()  # retrieve; ``watch`` itself handles ordinary errors
+    if cancelled:
+        raise asyncio.CancelledError

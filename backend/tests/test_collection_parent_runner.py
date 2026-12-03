@@ -1103,6 +1103,48 @@ async def test_parent_publishes_child_tag_warning_only_after_commit(
         await h.engine.dispose()
 
 
+# --- UI-ACTIVITY-TAG-PROGRESS: live child progress line (PRODUCT_SPEC §18) ------------
+
+
+@pytest.mark.anyio
+async def test_parent_publishes_each_child_progress_line_live_once_before_its_snapshot(
+    tmp_path: Path,
+) -> None:
+    from tests.test_staged_tag_copy import tiny_flac
+
+    h = Harness(tmp_path)
+    bus = RecordingBus()
+    try:
+        async with h.sessions() as session:
+            await jobs.stage_collection_job(
+                session, parent(collection_mode="audio", output_profile="flac"),
+                [child(2, title="A"), child(5, title="B")], owner_id="owner")
+            await session.commit()
+        h.adapters.source = source() | {"track": "Song"}
+        h.adapters.convert_bytes = tiny_flac()
+        assert await run_with(h, bus) == runner.ParentRunOutcome.EXHAUSTED
+        assert await status(h) == "completed"
+        # Each item's line is live before that item's snapshot and the terminal.
+        assert shape(bus) == [("activity.created", "info"), ("job.updated", None)] * 2 + [
+            ("activity.created", "info"), ("job.completed", None)]
+        expected = ["Item 2: Writing metadata", "Item 5: Writing metadata"]
+        progress = [e for e in bus.events if e["event"] == "activity.created"
+                    and e["data"]["message"].startswith("Item ")]
+        assert [p["data"]["message"] for p in progress] == expected
+        assert all(p["data"]["job_id"] == "parent" and p["data"]["event_type"] == "job"
+                   for p in progress)
+        async with h.sessions() as session:
+            rows = [r for r in await activity.list_events_for_job(session, "parent")
+                    if r.message.startswith("Item ")]
+        assert [(r.message, json.loads(r.details_json or "null")) for r in rows] == [
+            (expected[0], {"child_id": "child-2"}), (expected[1], {"child_id": "child-5"})]
+        assert [p["id"] for p in progress] == [r.id for r in rows]  # committed rows, once
+        assert await warning_rows(h) == []
+        assert not h.processes
+    finally:
+        await h.engine.dispose()
+
+
 # --- M7-LibraryCopyCollection: per-item copy warning publication -----------------------
 
 

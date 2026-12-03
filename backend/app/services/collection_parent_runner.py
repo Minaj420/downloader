@@ -210,6 +210,8 @@ async def run_collection_parent(
                     job_id, owner_id, child.id, deps=deps, cancel_event=cancel_event,
                     processes=processes, cancel_gate=cancel_gate,
                     committed_activities=committed,
+                    # Live, commit-confirmed progress line; never the sink.
+                    publish_activity=lambda event: publish_activities([event]),
                 )
             finally:
                 # Synchronous: committed child Activity is published even when

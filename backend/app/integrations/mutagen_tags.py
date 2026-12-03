@@ -21,10 +21,10 @@ from __future__ import annotations
 import base64
 import errno
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import StrEnum
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 
 from mutagen.flac import FLAC, Padding, Picture
 from mutagen.id3 import (
@@ -63,6 +63,17 @@ class TagOutcome(StrEnum):
     UNSUPPORTED = "unsupported"
     # Candidate untouched: no intended tags.
     NOTHING_TO_WRITE = "nothing_to_write"
+
+
+class TagWork(NamedTuple):
+    """What the native save that is about to start writes (at least one is set)."""
+
+    metadata: bool  # supplied text tags
+    cover: bool  # a new front cover (none was embedded yet)
+
+
+# Called once, synchronously, right before the native save. It must not raise.
+SaveStarted = Callable[[TagWork], None]
 
 
 class TagErrorKind(StrEnum):
@@ -670,6 +681,7 @@ def write_text_tags(candidate: BinaryIO, *, suffix: str, tags: TextTags) -> TagO
 
 def write_tags(
     candidate: BinaryIO, *, suffix: str, tags: TextTags, cover: bytes | None = None,
+    on_save_start: SaveStarted | None = None,
 ) -> TagOutcome:
     """``write_text_tags`` plus an optional JPEG front ``cover`` (M6.7).
 
@@ -679,6 +691,11 @@ def write_tags(
     byte. Text tags and cover are saved once and verified by one re-read of
     every stored tag plus the audio properties. ``NOTHING_TO_WRITE`` when no
     tags are supplied and the cover is absent or already present.
+
+    ``on_save_start`` is called exactly once with the ``TagWork`` right before
+    the native save, after eligibility, the existing front cover check and the
+    in-memory edit succeeded; never for an unsupported, unchanged or refused
+    candidate. It runs on the caller's thread and must not raise.
     """
     if cover is not None and not cover.startswith(_JPEG_MAGIC):
         raise ValueError("cover must be JPEG data")
@@ -705,7 +722,12 @@ def write_tags(
             assert cover is not None
             _add_front_cover(audio, cover)
         expected = _snapshot(audio)
+        # Last preparation step: a failed rewind is translated and signals nothing.
         handle.seek(0)
+    if on_save_start is not None:
+        # Outside the translation: a notifier fault is never a ``TagError``.
+        on_save_start(TagWork(metadata=tags != TextTags(), cover=add_cover))
+    with _translated(handle, TagErrorKind.WRITE):
         audio.save(handle)
         handle.flush()
 

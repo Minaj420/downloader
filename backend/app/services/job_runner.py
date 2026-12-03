@@ -41,7 +41,7 @@ from app.integrations.ffmpeg import (
     FFmpegProcessor,
     VideoDimensions,
 )
-from app.integrations.mutagen_tags import TAGGABLE_SUFFIXES, TagError
+from app.integrations.mutagen_tags import TAGGABLE_SUFFIXES, SaveStarted, TagError
 from app.integrations.ytdlp import (
     DownloadProgress,
     YtDlpDownloader,
@@ -260,16 +260,17 @@ def build_app_library_catalog(
 
 def _text_tag_editor(
     suffix: str, tags: TextTags | None, failures: list[TagError],
-    cover: bytes | None = None,
+    cover: bytes | None = None, *, on_save_start: SaveStarted | None = None,
 ) -> Callable[[BinaryIO], bool]:
     """Storage edit callback: keep the copy only when tags/cover were written.
 
     Only a typed ``TagError`` is captured (into ``failures``) and reported as
     "nothing kept", so storage still rechecks and pins the original. Genuine
     I/O and every other error propagate unchanged. The optional M6.7
-    ``cover`` is embedded on the same candidate (``track_artwork``).
+    ``cover`` is embedded on the same candidate (``track_artwork``);
+    ``on_save_start`` is the save-start progress hand-off (PRODUCT_SPEC §18).
     """
-    return tag_editor(suffix, tags, failures, cover)
+    return tag_editor(suffix, tags, failures, cover, on_save_start=on_save_start)
 
 
 def _post_processing_message(merging: bool, output: ConversionProfile | None) -> str:
@@ -516,9 +517,12 @@ class _JobExecution:
             # output is placed byte for byte through the normal path.
             if not cover.failed and (tags is not None or cover.image is not None):
                 await self._check_cancelled()
+                # The save-start progress line (PRODUCT_SPEC §18) is committed
+                # and published live, and drained before this returns.
                 edit = await stage_tagged_copy(
                     self._deps.storage, self._job_id, media_file,
                     tags=tags, cover=cover.image, make_editor=_text_tag_editor,
+                    announce=self._progress_activity,
                 )
                 selection = edit.selection
                 for failure in edit.errors:
@@ -847,6 +851,28 @@ class _JobExecution:
                 details=details,
             )
             await session.commit()
+        self._publish_activity(event)
+
+    async def _progress_activity(self, message: str) -> None:
+        """Tag/cover progress line (PRODUCT_SPEC §18) in its own short transaction.
+
+        A failed flush or COMMIT is rolled back explicitly (a failed SQLite
+        COMMIT can leave the transaction open) and re-raised to the caller's
+        best-effort watcher; only a committed row is published, once.
+        """
+        async with self._deps.session_factory() as session:
+            try:
+                event = await activity.add_activity_event(
+                    session,
+                    job_id=self._job_id,
+                    level="info",
+                    event_type="job",
+                    message=message,
+                )
+                await session.commit()
+            except BaseException:
+                await session.rollback()
+                raise
         self._publish_activity(event)
 
     def _publish_activity(self, event: ActivityEvent) -> None:

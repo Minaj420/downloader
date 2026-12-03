@@ -44,7 +44,13 @@ from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
 
 from app.integrations import mutagen_tags
-from app.integrations.mutagen_tags import TagError, TagErrorKind, TagOutcome, write_text_tags
+from app.integrations.mutagen_tags import (
+    TagError,
+    TagErrorKind,
+    TagOutcome,
+    TagWork,
+    write_text_tags,
+)
 from app.services.text_tags import TextTags
 from tests.test_ffmpeg_real_smoke import (
     _EVEN_SIZE,
@@ -1325,3 +1331,137 @@ def test_cover_dropped_on_save_is_a_verify_error(
     with pytest.raises(TagError) as caught:
         _write_cover(path, TextTags(title="T"), NEW_COVER)
     assert caught.value.kind is TagErrorKind.VERIFY
+
+
+# --- save-start hand-off (UI-ACTIVITY-TAG-PROGRESS, PRODUCT_SPEC §18) ----------
+
+
+def _write_watched(
+    path: Path, tags: TextTags, cover: bytes | None, started: Callable[[TagWork], None],
+) -> TagOutcome:
+    with path.open("r+b") as handle:
+        return mutagen_tags.write_tags(
+            handle, suffix=path.suffix, tags=tags, cover=cover, on_save_start=started,
+        )
+
+
+@requires_ffmpeg
+@core_formats
+@pytest.mark.parametrize("tags, cover, work", [
+    (TextTags(title="New"), None, TagWork(metadata=True, cover=False)),
+    (TextTags(), NEW_COVER, TagWork(metadata=False, cover=True)),
+    (TextTags(title="New"), NEW_COVER, TagWork(metadata=True, cover=True)),
+], ids=["metadata", "cover", "both"])
+def test_save_start_is_reported_once_right_before_the_native_save(
+    tmp_path: Path, fmt: _Format, tags: TextTags, cover: bytes | None, work: TagWork,
+) -> None:
+    path = _make(tmp_path, fmt)
+    before = _file_digest(path)
+    seen: list[tuple[TagWork, tuple[int, str]]] = []
+
+    assert _write_watched(
+        path, tags, cover, lambda w: seen.append((w, _file_digest(path))),
+    ) is TagOutcome.WRITTEN
+
+    # Exactly once, while the candidate was still unsaved.
+    assert seen == [(work, before)]
+    assert _file_digest(path) != before
+
+
+@requires_ffmpeg
+@core_formats
+def test_existing_front_cover_reports_metadata_only_or_nothing(
+    tmp_path: Path, fmt: _Format,
+) -> None:
+    path = _make(tmp_path, fmt)
+    _seed(path, fmt, _cover_jpeg(tmp_path).read_bytes())
+    seen: list[TagWork] = []
+
+    assert _write_watched(path, TextTags(), NEW_COVER, seen.append) is (
+        TagOutcome.NOTHING_TO_WRITE)
+    assert seen == []
+    assert _write_watched(path, TextTags(title="New"), NEW_COVER, seen.append) is (
+        TagOutcome.WRITTEN)
+    assert seen == [TagWork(metadata=True, cover=False)]
+
+
+@pytest.mark.parametrize("suffix, data, tags, cover, outcome", [
+    (".wav", b"RIFF\x00\x00\x00\x00WAVE", FULL, NEW_COVER, TagOutcome.UNSUPPORTED),
+    (".mp3", b"RIFF\x00\x00\x00\x00WAVEfmt ", FULL, NEW_COVER, TagOutcome.UNSUPPORTED),
+    (".flac", b"fLaC", TextTags(), None, TagOutcome.NOTHING_TO_WRITE),
+], ids=["suffix", "content", "no_work"])
+def test_unsupported_or_unchanged_candidate_reports_nothing(
+    suffix: str, data: bytes, tags: TextTags, cover: bytes | None, outcome: TagOutcome,
+) -> None:
+    seen: list[TagWork] = []
+    buffer = io.BytesIO(data)
+    assert mutagen_tags.write_tags(
+        buffer, suffix=suffix, tags=tags, cover=cover, on_save_start=seen.append,
+    ) is outcome
+    assert seen == [] and buffer.getvalue() == data
+
+
+def test_parse_failure_reports_nothing() -> None:
+    seen: list[TagWork] = []
+    with pytest.raises(TagError) as caught:
+        mutagen_tags.write_tags(
+            io.BytesIO(b"fLaC"), suffix=".flac", tags=FULL, cover=NEW_COVER,
+            on_save_start=seen.append,
+        )
+    assert caught.value.kind is TagErrorKind.PARSE and seen == []
+
+
+@requires_ffmpeg
+def test_pre_save_refusal_reports_nothing(tmp_path: Path) -> None:
+    path = _make(tmp_path, _BY_NAME["mp3"])
+    with path.open("ab") as handle:
+        handle.write(b"TAG" + b"\x00" * 125)
+    before = _file_digest(path)
+    seen: list[TagWork] = []
+    with pytest.raises(TagError) as caught:
+        _write_watched(path, TextTags(title="T"), NEW_COVER, seen.append)
+    assert caught.value.kind is TagErrorKind.WRITE
+    assert seen == [] and _file_digest(path) == before
+
+
+@requires_ffmpeg
+@core_formats
+@pytest.mark.parametrize("code", [errno.EIO, errno.EINVAL])
+def test_failed_final_rewind_signals_nothing(
+    tmp_path: Path, fmt: _Format, code: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _make(tmp_path, fmt)
+    before = _file_digest(path)
+    error = OSError(code, "injected")
+    seen: list[TagWork] = []
+    real_snapshot = mutagen_tags._snapshot
+    with path.open("r+b") as raw:
+        faulty = _FaultyFile(raw, "seek", error, armed=False)
+
+        def snapshot(audio: Any) -> object:
+            # The in-memory edit is done; the next handle call is the final rewind.
+            expected = real_snapshot(audio)
+            faulty.armed = True
+            return expected
+
+        monkeypatch.setattr(mutagen_tags, "_snapshot", snapshot)
+        with pytest.raises(OSError) as caught:
+            mutagen_tags.write_tags(
+                cast(BinaryIO, faulty), suffix=fmt.suffix, tags=TextTags(title="T"),
+                cover=NEW_COVER, on_save_start=seen.append,
+            )
+    assert caught.value is error
+    assert seen == [] and _file_digest(path) == before
+
+
+@requires_ffmpeg
+def test_notifier_fault_is_not_a_tag_error_and_nothing_is_saved(tmp_path: Path) -> None:
+    path = _make(tmp_path, _BY_NAME["flac"])
+    before = _file_digest(path)
+
+    def broken(work: TagWork) -> None:
+        raise LookupError("notifier bug")
+
+    with pytest.raises(LookupError):
+        _write_watched(path, TextTags(title="T"), None, broken)
+    assert _file_digest(path) == before

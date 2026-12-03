@@ -147,6 +147,7 @@ async def run_collection_child(
     job_id: str, owner_id: str, child_id: str, *, deps: ChildRunnerDeps,
     cancel_event: asyncio.Event, processes: dict[str, asyncio.subprocess.Process],
     cancel_gate: threading.Lock, committed_activities: list[ActivityEvent] | None = None,
+    publish_activity: Callable[[ActivityEvent], None] | None = None,
 ) -> ChildResult:
     """Claim persisted eligibility before probing; commit each staged transaction.
 
@@ -157,6 +158,9 @@ async def run_collection_child(
     is a per-call caller-owned sink: an Activity row is appended only right
     after its transaction committed, so the caller may publish it even when
     this call later raises (e.g. cancellation or cleanup failure).
+    ``publish_activity`` is the caller's commit-confirmed live publisher: the
+    tag/cover progress line (PRODUCT_SPEC §18) is handed to it once, right
+    after its own short transaction committed, never through the sink.
 
     Opt-in extra App Library copy (PRODUCT_SPEC §11): once this attempt's Plex
     primary placement has returned (``execution.published``), a parent Cancel
@@ -164,7 +168,8 @@ async def run_collection_child(
     Caller/shutdown cancellation still interrupts it. Legacy is unchanged.
     """
     execution = _ChildExecution(job_id, owner_id, child_id, deps, cancel_event,
-                                processes, cancel_gate, committed_activities)
+                                processes, cancel_gate, committed_activities,
+                                publish_activity)
     task = asyncio.create_task(execution.run())
     cancel_task: asyncio.Task[None] | None = None
     delivered = False
@@ -253,11 +258,13 @@ class _ChildExecution:
     def __init__(self, job_id: str, owner_id: str, child_id: str, deps: ChildRunnerDeps,
                  cancel_event: asyncio.Event, processes: dict[str, asyncio.subprocess.Process],
                  cancel_gate: threading.Lock,
-                 committed_activities: list[ActivityEvent] | None = None) -> None:
+                 committed_activities: list[ActivityEvent] | None = None,
+                 publish_activity: Callable[[ActivityEvent], None] | None = None) -> None:
         self.job_id, self.owner_id, self.child_id = job_id, owner_id, child_id
         self.deps, self.cancel_event = deps, cancel_event
         self.processes, self.cancel_gate = processes, cancel_gate
         self.committed_activities = committed_activities
+        self.publish_activity = publish_activity
         self.stopped = threading.Event()
         self.cancel_pending = False
         self.process: asyncio.subprocess.Process | None = None
@@ -282,6 +289,26 @@ class _ChildExecution:
                 raise _LostClaim
             await session.commit()
         self.status = status
+
+    async def tag_progress(self, child: JobItem, message: str) -> None:
+        """Live progress line (PRODUCT_SPEC §18) in its own short transaction.
+
+        ``Item N:`` is the persisted source ordinal; ``child_id`` is in details.
+        Published once, only after commit; failures are handled by the caller.
+        """
+        async with self.deps.session_factory() as session:
+            try:
+                event = await activity.add_activity_event(
+                    session, job_id=self.job_id, level="info", event_type="job",
+                    message=f"Item {child.source_order}: {message}",
+                    details={"child_id": child.id},
+                )
+                await session.commit()
+            except BaseException:
+                await session.rollback()
+                raise
+        if self.publish_activity is not None:
+            self.publish_activity(event)
 
     def register(self, process: asyncio.subprocess.Process) -> asyncio.Task[Any] | None:
         self.process = process
@@ -436,6 +463,7 @@ class _ChildExecution:
                         edit = await stage_tagged_copy(
                             self.deps.storage, child.id, media,
                             tags=tags, cover=cover.image, make_editor=_text_tag_editor,
+                            announce=lambda message: self.tag_progress(child, message),
                         )
                         selection = edit.selection
                         failures: list[TagError] = edit.errors

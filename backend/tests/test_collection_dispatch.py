@@ -216,6 +216,40 @@ async def test_live_collection_global_slots_and_sequential_children(
 
 
 @pytest.mark.anyio
+async def test_live_child_progress_line_reaches_the_production_bus_once(tmp_path: Path) -> None:
+    from app.models.jobs import ActivityEvent
+    from tests.test_prepared_media import source
+    from tests.test_staged_tag_copy import tiny_flac
+
+    h = Harness(tmp_path)
+    manager, _ = runtime(h)
+    bus = cast(RecordingBus, manager._deps.bus)
+    try:
+        async with h.sessions() as session:
+            await jobs.stage_collection_job(
+                session, parent(collection_mode="audio", output_profile="flac"),
+                [child(2, title="A")], owner_id="owner")
+            await session.commit()
+        h.adapters.source = source() | {"track": "Song"}
+        h.adapters.convert_bytes = tiny_flac()
+        await manager.start()
+        assert (await terminal(h)).status == "completed"
+        await manager.wait_for_attempt("parent", retrieve_outcome=True)
+        progress = [e for e in bus.events if e["event"] == "activity.created"
+                    and e["data"]["message"] == "Item 2: Writing metadata"]
+        async with h.sessions() as session:
+            rows = (await session.scalars(select(ActivityEvent.id).where(
+                ActivityEvent.message == "Item 2: Writing metadata"))).all()
+        # QueueManager -> parent publisher: the committed row, live exactly once.
+        assert [e["id"] for e in progress] == list(rows) and len(rows) == 1
+        names = [e["event"] for e in bus.events]
+        assert bus.events.index(progress[0]) < names.index("job.completed")
+    finally:
+        await manager.stop()
+        await h.engine.dispose()
+
+
+@pytest.mark.anyio
 async def test_startup_marker_settlement_before_any_probe_and_unsupported_filter(tmp_path: Path):
     h = Harness(tmp_path)
     manager, _ = runtime(h)

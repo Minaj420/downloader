@@ -8,6 +8,7 @@ FLAC, a stub FFmpeg cover step. Real FFmpeg image processing is covered in
 import asyncio
 import logging
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -16,7 +17,7 @@ import pytest
 from mutagen.flac import FLAC, Picture
 
 from app.integrations.ffmpeg import FFmpegError, FFmpegFailureCause, FFmpegFailureKind
-from app.integrations.mutagen_tags import TagError, TagErrorKind
+from app.integrations.mutagen_tags import TagError, TagErrorKind, TagWork
 from app.services import track_artwork
 from app.services.storage_service import (
     MediaFileNotRegularError,
@@ -462,3 +463,239 @@ def test_genuine_io_error_in_the_edit_propagates(tmp_path: Path) -> None:
     with no_fd_leak(), pytest.raises(OSError):
         tagged(storage, media, tags=TAGS, cover=COVER, make_editor=broken)
     assert leftovers(storage) == ["media.flac"]
+
+
+# --- save-start progress line (UI-ACTIVITY-TAG-PROGRESS, PRODUCT_SPEC §18) ----------
+
+
+async def loop_turn() -> None:
+    """One deterministic event-loop turn (no timing sleep)."""
+    turned = asyncio.get_running_loop().create_future()
+    asyncio.get_running_loop().call_soon(turned.set_result, None)
+    await turned
+
+
+def with_front_cover(media: Path) -> None:
+    audio = FLAC(media)
+    old = Picture()
+    old.type, old.mime, old.data = 3, "image/png", b"\x89PNG old cover"
+    audio.add_picture(old)
+    audio.save()
+
+
+async def announced(
+    storage: StorageService, media: Path, *, tags: TextTags | None, cover: bytes | None,
+    announce: Any, make_editor: Any = tag_editor,
+) -> track_artwork.TaggedCopy:
+    result = await stage_tagged_copy(
+        storage, KEY, media, tags=tags, cover=cover, make_editor=make_editor,
+        announce=announce,
+    )
+    # The watcher is owned and drained: no task outlives the call.
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+    return result
+
+
+@pytest.mark.parametrize("tags, cover, held, expected", [
+    (TAGS, None, False, ["Writing metadata"]),
+    (None, COVER, False, ["Embedding cover art"]),
+    (TAGS, COVER, False, ["Writing metadata and embedding cover art"]),
+    (TAGS, COVER, True, ["Writing metadata"]),  # existing cover kept
+    (None, COVER, True, []),  # existing cover kept, nothing else to write
+], ids=["metadata", "cover", "both", "held_cover_with_tags", "held_cover_only"])
+def test_one_fixed_progress_line_for_the_actual_work(
+    tmp_path: Path, tags: TextTags | None, cover: bytes | None, held: bool,
+    expected: list[str],
+) -> None:
+    storage = make_storage(tmp_path)
+    media = staged_flac(storage)
+    if held:
+        with_front_cover(media)
+    lines: list[str] = []
+
+    async def announce(message: str) -> None:
+        lines.append(message)
+
+    with no_fd_leak():
+        result = asyncio.run(announced(storage, media, tags=tags, cover=cover,
+                                       announce=announce))
+        assert result.selection is not None
+        assert result.selection.edited is bool(expected)
+        result.selection.discard()
+    assert lines == expected
+    assert leftovers(storage) == ["media.flac"]
+
+
+@pytest.mark.parametrize("data, tags_failed, cover_failed", [
+    (b"OggS\x00\x02 not flac", False, False),  # unsupported: unchanged, silent
+    (b"fLaC", False, True),  # refused before saving: the existing fallback
+], ids=["unsupported", "refused"])
+def test_unsupported_or_refused_edit_announces_nothing(
+    tmp_path: Path, data: bytes, tags_failed: bool, cover_failed: bool,
+) -> None:
+    storage = make_storage(tmp_path)
+    media = staged_flac(storage, data)
+    lines: list[str] = []
+
+    async def announce(message: str) -> None:
+        lines.append(message)
+
+    with no_fd_leak():
+        result = asyncio.run(announced(storage, media, tags=TAGS, cover=COVER,
+                                       announce=announce))
+        assert result.selection is not None and not result.selection.edited
+        assert (result.tags_failed, result.cover_failed) == (tags_failed, cover_failed)
+        result.selection.discard()
+    assert lines == [] and media.read_bytes() == data
+
+
+def test_progress_line_is_delivered_while_the_save_is_still_in_flight(
+    tmp_path: Path,
+) -> None:
+    storage = make_storage(tmp_path)
+    media = staged_flac(storage)
+    release, saved = threading.Event(), threading.Event()
+
+    def holding_editor(suffix: str, tags: Any, failures: list[TagError], cover: Any = None,
+                       *, on_save_start: Any) -> Callable[[BinaryIO], bool]:
+        def hold(work: Any) -> None:
+            on_save_start(work)
+            assert release.wait(5), "test did not release the save"
+
+        edit = tag_editor(suffix, tags, failures, cover, on_save_start=hold)
+
+        def run(handle: BinaryIO) -> bool:
+            try:
+                return edit(handle)
+            finally:
+                saved.set()
+
+        return run
+
+    async def main() -> track_artwork.TaggedCopy:
+        delivered = asyncio.Event()
+        lines: list[tuple[str, bool]] = []
+
+        async def announce(message: str) -> None:
+            lines.append((message, saved.is_set()))
+            delivered.set()
+
+        task = asyncio.create_task(stage_tagged_copy(
+            storage, KEY, media, tags=TAGS, cover=COVER, make_editor=holding_editor,
+            announce=announce,
+        ))
+        await asyncio.wait_for(delivered.wait(), 5)
+        # Delivered live, while the storage worker still holds the save.
+        assert lines == [("Writing metadata and embedding cover art", False)]
+        assert not task.done()
+        release.set()
+        result = await task
+        assert lines == [("Writing metadata and embedding cover art", False)]
+        return result
+
+    try:
+        with no_fd_leak():
+            result = asyncio.run(main())
+            assert result.selection is not None and result.selection.edited
+            assert front_covers(result.selection.path) == [COVER]
+            result.selection.discard()
+    finally:
+        release.set()
+
+
+def test_failed_announcement_changes_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    storage = make_storage(tmp_path)
+    media = staged_flac(storage)
+
+    async def announce(message: str) -> None:
+        raise RuntimeError("database is locked")
+
+    with no_fd_leak(), caplog.at_level(logging.WARNING, logger="app.services.track_artwork"):
+        result = asyncio.run(announced(storage, media, tags=TAGS, cover=COVER,
+                                       announce=announce))
+        assert result.selection is not None and result.selection.edited
+        assert (result.tags_failed, result.cover_failed, result.errors) == (False, False, [])
+        assert front_covers(result.selection.path) == [COVER]
+        result.selection.discard()
+    assert "tag progress activity not recorded" in caplog.text
+    assert "database is locked" not in caplog.text
+
+
+def test_edit_error_after_the_announcement_drains_then_propagates(tmp_path: Path) -> None:
+    storage = make_storage(tmp_path)
+    media = staged_flac(storage)
+    lines: list[str] = []
+
+    def failing_after_start(suffix: str, tags: Any, failures: Any, cover: Any = None,
+                            *, on_save_start: Any) -> Callable[[BinaryIO], bool]:
+        def edit(handle: BinaryIO) -> bool:
+            on_save_start(TagWork(metadata=True, cover=False))
+            raise OSError(28, "No space left on device")
+        return edit
+
+    async def announce(message: str) -> None:
+        await loop_turn()  # still running when storage has already raised
+        lines.append(message)
+
+    async def main() -> None:
+        with pytest.raises(OSError):
+            await announced(storage, media, tags=TAGS, cover=None, announce=announce,
+                            make_editor=failing_after_start)
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    with no_fd_leak():
+        asyncio.run(main())
+    assert lines == ["Writing metadata"]
+    assert leftovers(storage) == ["media.flac"]
+
+
+def test_repeated_cancel_during_post_storage_drain_discards_selection_once(
+    tmp_path: Path,
+) -> None:
+    storage = make_storage(tmp_path)
+    media = staged_flac(storage)
+    real_stage = storage.stage_edited_copy
+    selections: list[Any] = []
+
+    async def main() -> None:
+        entered, release, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        lines: list[str] = []
+
+        async def spy(staging_key: str, source: Path, edit: Any) -> Any:
+            result = await real_stage(staging_key, source, edit)
+            selections.append(result)
+            returned.set()
+            return result
+
+        async def announce(message: str) -> None:
+            entered.set()
+            await release.wait()
+            lines.append(message)
+
+        storage.stage_edited_copy = spy  # type: ignore[method-assign]
+        task = asyncio.create_task(stage_tagged_copy(
+            storage, KEY, media, tags=TAGS, cover=None, announce=announce,
+        ))
+        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(returned.wait(), 5)
+        # Storage returned a pinned edited copy; only the watcher is draining.
+        [selection] = selections
+        assert selection.edited and selection.path.exists()
+        for _ in range(3):
+            task.cancel()
+            await loop_turn()
+            assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert lines == ["Writing metadata"]  # the announcement itself completed
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    with no_fd_leak():
+        asyncio.run(main())
+    [selection] = selections
+    assert not selection.path.exists()  # own copy unlinked, pin closed
+    assert leftovers(storage) == ["media.flac"]
+    assert media.read_bytes() == tiny_flac()
