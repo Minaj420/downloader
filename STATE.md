@@ -10,7 +10,6 @@
 - Paralel: normal kullanımda takılınan yerler v0.2 kapsamı için not edilir. Onay bekleyen diğer adaylar: non-root container, yt-dlp sabitleme ve v0.2 kapsamı.
 - **DOCS-ARCH-SPLIT (onaysız öneri):** `ARCHITECTURE.md` güncel mimari referansı olarak kalsın; kararlar `docs/decisions/`, milestone tasarım ve tarihçesi `docs/design/` altında, durum `STATE.md`'de. İçerik silinmez; taşınır ve linklenir, onaylı kararlarla öneriler ayrı kalır. İlk adım yalnız kapanmış milestone tarihçesi; kalanı sonraya.
 - **Library → Dosyayı indir (v0.2, onaysız öneri; M8'den ayrı):** App Library veya Plex'te kayıtlı tek parçayı tarayıcıdan olduğu gibi indir; yeniden dönüştürme, sunucuda ek kopya ve albüm ZIP'i ilk kapsamın dışında.
-- Bekleyen toplu Compose smoke (UI-VERSION): başlıkta uygulama sürümü `Backend online` yanında görünür; dar ekranda yerleşim ve okunabilirlik korunur.
 ## Açık kararlar
 - M6.6 güvenilir albüm grubu/ön hazırlık ve çoklu album_artists klasör değeri; M6.7 cover.jpg seçimi açık.
 - M6.9 yalnız seçim ekranından kullanıcı isterse; MB/CAA aday, hak/API/embed koşulları o işte netleşecek.
