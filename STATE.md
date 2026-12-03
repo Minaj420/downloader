@@ -10,7 +10,8 @@
 - v0.1 kapandı (`v0.1.0`): son gate 8/8, kullanıcı Docker Compose kabulü 5/5 PASS; plansız v0.1 zorunluluğu saptanmadı.
 - **OPS-CI kapandı:** 2026-12-03 GitHub-hosted Linux push koşusu PASS: Python 3.12 backend ve Node 24 frontend. PR tetiklemesi ayrıca denenmedi.
 - **OPS-YTDLP-PIN kapandı:** Compose imajı derlendi ve başladı; `yt-dlp` 2026.11.23 doğrulandı. Kullanıcı gerçek kaynaktan tek parça indirme denemesini PASS bildirdi.
-- Paralel: normal kullanımda takılınan yerler v0.2 kapsamı için not edilir. Diğer adaylar: non-root container ve v0.2 kapsamı.
+- Paralel: normal kullanımda takılınan yerler v0.2 kapsamı için not edilir. Adaylar: non-root UID/GID (M7/S1, ayrı Opus işi) ve v0.2 kapsamı.
+- **RETRO-V01 (planlandı, henüz başlanmadı):** v0.1 ajan sürecini değerlendir: review'da gerçek hatalar ve gürültü, en çok kota tüketen milestone'lar, Opus seçiminin nerede gerekli olduğu.
 - **Library → Dosyayı indir (v0.2, onaysız öneri; M8'den ayrı):** App Library veya Plex'te kayıtlı tek parçayı tarayıcıdan olduğu gibi indir; yeniden dönüştürme, sunucuda ek kopya ve albüm ZIP'i ilk kapsamın dışında.
 ## Açık kararlar
 - M6.6 güvenilir albüm grubu/ön hazırlık ve çoklu album_artists klasör değeri; M6.7 cover.jpg seçimi açık.
@@ -48,7 +49,6 @@
 - should-fix: geniş git diff/log izinleri --output seçeneğini dışlamıyor; yalnız salt-okunur biçimler kullanılır, config bakımı ayrı.
 - gh PR wildcard'ları repo/hedef/body-file sınırını sağlamaz; açık repo/base/head ve düz metin body kullanılmalı.
 - Canlı slash yüklenmesi ve tüm ask/deny/yol dışı izin sınırları doğrulanmış değil.
-- Teknik takip: non-root UID/GID→M7/S1 ayrı Opus işi.
 ## Son gate
 - 2026-12-03 v0.1 son gate 8/8 PASS, yerel Linux: backend pytest 4006 geçti/3 atlandı/5 uyarı; frontend 492 test, kontrast 20/20. Compose kabulü ayrı.
 ## Bilinen riskler
