@@ -158,8 +158,8 @@ otomasyon veya Git işlemi eklemez.
   talebiyle yapılır. Yayımlanmış tag taşınmaz.
 - STATE yalnız aktif sürüm adayını/engelini tutar; geçmiş sürüm dökümü içermez.
 - Kullanıcıyı veya kurulumu etkileyen tamamlanmış her değişiklik için `CHANGELOG.md`
-  dosyasının `Unreleased` bölümüne, aynı işin commit’inde veya PR’ında kısa bir madde
-  eklenir. Yalnızca test, refaktör, CI veya iç belge değişiklikleri yazılmaz. Sürüm
+  dosyasının `Unreleased` bölümüne, aynı işin commit’inde veya PR’ında İngilizce kısa bir
+  madde eklenir. Yalnızca test, refaktör, CI veya iç belge değişiklikleri yazılmaz. Sürüm
   onaylandığında yalnızca o sürüme giren maddeler numaralı başlığa taşınır.
 - Main yeni sürüm işi içeriyorsa bakım etiketi rastgele HEAD üzerine konmaz. Ayrı bir bakım
   hazırlığı gerekirse lead bunu önerir; dal önceden açılmaz.
