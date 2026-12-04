@@ -52,6 +52,7 @@ permission:
     "bash scripts/lead-git.sh pr *": allow
     "gh pr list *": allow
     "gh pr view *": allow
+    "docker compose version": ask
     "git commit *--amend*": deny
 ---
 
