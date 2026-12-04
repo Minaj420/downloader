@@ -55,7 +55,7 @@ def test_unknown_api_route_returns_404(spa_client: TestClient) -> None:
     assert response.status_code == 404
 
 
-def test_openapi_title_is_subtract(spa_client: TestClient) -> None:
+def test_openapi_reports_subtract_title_and_version(spa_client: TestClient) -> None:
     response = spa_client.get("/openapi.json")
 
     assert response.status_code == 200
@@ -64,10 +64,8 @@ def test_openapi_title_is_subtract(spa_client: TestClient) -> None:
     assert info["version"] == "0.1.0"
 
 
-def test_destination_unavailable_message_uses_subtract_branding() -> None:
-    error = JobError(JobErrorCode.DESTINATION_UNAVAILABLE)
-
-    assert error.message == (
+def test_destination_unavailable_message_uses_subtract() -> None:
+    assert JobError(JobErrorCode.DESTINATION_UNAVAILABLE).message == (
         "The selected Plex folder is not available. It must be configured and "
         "writable when Subtract starts; check the mount and restart Subtract."
     )
