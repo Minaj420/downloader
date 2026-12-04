@@ -74,11 +74,37 @@ jobs:
     name: Docker image health
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Job-level so every Compose step (including logs and cleanup) interpolates.
+    # A numeric CI-only identity without a passwd entry, unlike the runner user.
+    env:
+      DOWNLOADER_UID: "10001"
+      DOWNLOADER_GID: "10001"
     steps:
       - name: Checkout
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+
+      # A missing or empty identity must fail interpolation with the README hint.
+      - name: Compose rejects missing or empty UID/GID
+        run: |
+          for var in DOWNLOADER_UID DOWNLOADER_GID; do
+            if out=$(env -u "${var}" docker compose config --quiet 2>&1); then
+              echo "compose accepted unset ${var}"; exit 1
+            fi
+            grep -F "Set ${var} in .env" <<<"${out}"
+            if out=$(env "${var}=" docker compose config --quiet 2>&1); then
+              echo "compose accepted empty ${var}"; exit 1
+            fi
+            grep -F "Set ${var} in .env" <<<"${out}"
+          done
+
+      # Bind sources owned by the job identity, as the README asks the owner to
+      # prepare them (Docker would otherwise create missing ones as root).
+      - name: Prepare bind folders
+        run: |
+          mkdir -p data/state data/staging data/library
+          sudo chown "${DOWNLOADER_UID}:${DOWNLOADER_GID}" data/state data/staging data/library
 
       # Builds the real image and waits for the container to start and, when the
       # Dockerfile defines a HEALTHCHECK, to become healthy. No external media
@@ -95,6 +121,50 @@ jobs:
             --write-out '%{http_code}' http://localhost:8080/api/v1/health)
           echo "GET /api/v1/health -> HTTP ${status}"
           test "${status}" = "200"
+
+      - name: Check effective non-root identity
+        run: |
+          test "$(docker compose exec -T downloader id -u)" = "${DOWNLOADER_UID}"
+          test "$(docker compose exec -T downloader id -g)" = "${DOWNLOADER_GID}"
+          test "$(stat -c '%u:%g' data/state/downloader.db)" = "${DOWNLOADER_UID}:${DOWNLOADER_GID}"
+
+      # The start script must stop before Alembic for UID 0 or GID 0.
+      - name: Container refuses root UID or GID
+        run: |
+          for ids in 0:0 "${DOWNLOADER_UID}:0" "0:${DOWNLOADER_GID}"; do
+            if out=$(docker compose run --rm --no-deps -T --user "${ids}" downloader 2>&1); then
+              echo "container started as ${ids}"; exit 1
+            fi
+            grep -F "refusing to run as UID" <<<"${out}"
+          done
+
+      # Docker resolves names such as nobody:nogroup to non-root IDs; startup
+      # must still refuse them, and any effective ID that differs from the
+      # configured numbers, before Alembic.
+      - name: Container refuses named or mismatched identities
+        run: |
+          for pair in nobody:nogroup "nobody:${DOWNLOADER_GID}" "${DOWNLOADER_UID}:nogroup"; do
+            if out=$(DOWNLOADER_UID="${pair%%:*}" DOWNLOADER_GID="${pair#*:}" \
+                docker compose run --rm --no-deps -T downloader 2>&1); then
+              echo "container started with ${pair}"; exit 1
+            fi
+            grep -F "must be a plain decimal non-root number" <<<"${out}"
+          done
+          if out=$(docker compose run --rm --no-deps -T --user 10002:10002 downloader 2>&1); then
+            echo "container started with a mismatched identity"; exit 1
+          fi
+          grep -F "but DOWNLOADER_UID/DOWNLOADER_GID say" <<<"${out}"
+
+      # Realistic upgrade trigger: a database left root-owned by an older root
+      # container must stop startup clearly instead of opening read-only.
+      - name: Container refuses a root-owned database
+        run: |
+          docker compose stop downloader
+          sudo chown 0:0 data/state/downloader.db
+          if out=$(docker compose run --rm --no-deps -T downloader 2>&1); then
+            echo "container started with a root-owned database"; exit 1
+          fi
+          grep -F "cannot read and write the existing database file" <<<"${out}"
 
       - name: Show compose logs on failure
         if: failure()

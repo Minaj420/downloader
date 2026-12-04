@@ -37,6 +37,14 @@ container identity, free host port, Plex disabled, and the three verified
 binds; do not run this checklist against existing data mounts. If isolation
 cannot be verified, mark the run **BLOCKED**.
 
+The container runs only as the numeric non-root `DOWNLOADER_UID`/
+`DOWNLOADER_GID` (README "Runtime user and permissions"). Create the throwaway
+bind sources yourself, owned by that ID, before startup; Docker would create
+missing ones as root and the container then refuses to start. Every Compose
+command, including the ones below and `scripts/smoke.sh` (run with `sudo`),
+needs both values, so keep them in the project `.env` file rather than the
+shell environment.
+
 1. **Runtime binaries** — in the runtime actually under test (development
    virtualenv or container), check `yt-dlp --version` and `ffmpeg -version`.
    Both must resolve to the real binaries used by the pipeline.

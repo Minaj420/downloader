@@ -4,6 +4,11 @@ services:
     image: downloader:latest
     container_name: downloader
     restart: unless-stopped
+    # Required: the numeric non-root UID/GID that owns ./data (set both in the
+    # .env file next to this file; see README). There is no default and no root
+    # fallback. The same values are passed into the container (environment
+    # below) so startup can refuse names such as nobody, 0 and any mismatch.
+    user: "${DOWNLOADER_UID:?Set DOWNLOADER_UID in .env to your chosen numeric non-root UID (see README)}:${DOWNLOADER_GID:?Set DOWNLOADER_GID in .env to your chosen numeric non-root GID (see README)}"
     # Outer stop budget, larger than the 5 s HTTP graceful wait in the image CMD
     # so queue drain/settlement has room. Not a guarantee: an overrun is
     # force-killed and startup recovery applies.
@@ -13,6 +18,9 @@ services:
       # For Tailscale/homelab access, override DOWNLOADER_BIND_ADDRESS (see README).
       - "${DOWNLOADER_BIND_ADDRESS:-127.0.0.1}:${DOWNLOADER_PORT:-8080}:8080"
     environment:
+      # Checked by the image start script before migrations; not app settings.
+      DOWNLOADER_UID: "${DOWNLOADER_UID:?Set DOWNLOADER_UID in .env to your chosen numeric non-root UID (see README)}"
+      DOWNLOADER_GID: "${DOWNLOADER_GID:?Set DOWNLOADER_GID in .env to your chosen numeric non-root GID (see README)}"
       DOWNLOADER_STATE_DIR: /data/state
       DOWNLOADER_STAGING_DIR: /data/staging
       DOWNLOADER_LIBRARY_DIR: /data/library
@@ -28,3 +36,7 @@ services:
       # Optional Plex library mounts:
       # - /srv/media/music:/media/plex-music
       # - /srv/media/videos:/media/plex-videos
+    # Optional: an extra numeric group that may write the Plex folders, when it
+    # differs from DOWNLOADER_GID (see README):
+    # group_add:
+    #   - "<numeric GID>"

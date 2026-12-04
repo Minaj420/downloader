@@ -1141,6 +1141,13 @@ Plex mounts require write permission for Downloader.
 
 The application must fail clearly if a configured destination is not writable.
 
+**Runtime identity (APPROVED user decision, M7/S1).** The shipped Compose runs the container only as the numeric non-root UID/GID the installation owner explicitly sets (`DOWNLOADER_UID`/`DOWNLOADER_GID` in `.env`, Compose `user:`); a missing or empty value fails Compose interpolation. There is no default identity, no image `USER` and no root fallback. Boundaries, all in deployment files (no application code or migration):
+
+- The image start script runs as that user and, before Alembic, refuses an effective UID 0 or GID 0, a state directory it cannot read/write/traverse (SQLite also creates WAL/SHM files there), and an existing `downloader.db`/`-wal`/`-shm` it cannot read and write. Realistic trigger: a database left root-owned by the earlier root container, which SQLite would otherwise open read-only, so startup could look healthy while writes fail. Startup stops with a clear message; an unreadable existing database is never treated as absent.
+- The ID needs no NSS entry: `HOME` and `XDG_CACHE_HOME` point to a private throwaway directory under `/tmp` for yt-dlp/Deno caches.
+- No automatic `chown`/`chmod`, root entrypoint, init service or broad permissions. The owner prepares only the app's own mounts manually; Plex write access is granted minimally (README "Runtime user and permissions").
+- The §47 startup write probe still reports staging/target writability per startup; the start-script check above covers only identity and state access.
+
 ---
 
 # 27. Display Paths
@@ -2358,7 +2365,7 @@ Non-blocking findings recorded at 18 close (open; no implementation, no fix clai
 3. A queued child under an interrupted parent needs a truthful label (M6.5 UI); no DB queued enum or auto-run policy change.
 4. A separate Interrupted badge (19): PRESENTATION ONLY evaluation, decision pending; no new backend status enum is approved.
 5. Expected SSE cancel at shutdown prints a huge traceback (19 diagnostics): evaluate a narrow known-shutdown-cancellation concise one-line log; real exceptions must not be hidden, no global filter or new runner, and no fix claim without evidence.
-6. Container data files are root-owned (user report, corroborated: Dockerfile has no `USER`). This is known deployment technical debt, not an approved long-term design. Link to the M7/S1 writable-check (§47 startup probe) as a separate bounded Opus task: a non-root UID/GID plan compatible with existing files; no chown/migration implementation and no invented user values.
+6. Container data files are root-owned (user report, corroborated: Dockerfile has no `USER`). This is known deployment technical debt, not an approved long-term design. Link to the M7/S1 writable-check (§47 startup probe) as a separate bounded Opus task: a non-root UID/GID plan compatible with existing files; no chown/migration implementation and no invented user values. (Decided later: §26 "Runtime identity".)
 
 Coverage closure question: full v0.1 coverage was not re-audited; previously recorded audit gaps remain assigned, no new scope is claimed, and this bounded record leaves no newly orphaned gap.
 
