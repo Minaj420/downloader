@@ -119,6 +119,232 @@ def test_branch_refuses_dirty_tree(repo: Path) -> None:
     assert git(repo, "branch", "--list", "feat/x") == ""
 
 
+# --- branch --wip -----------------------------------------------------------------------
+
+def make_dirty(repo: Path) -> str:
+    (repo / "tracked.txt").write_text("v1")
+    git(repo, "add", "tracked.txt")
+    git(repo, "commit", "-q", "-m", "tracked")
+    (repo / "tracked.txt").write_text("v2 uncommitted")
+    (repo / "new.txt").write_text("untracked")
+    return git(repo, "status", "--porcelain")
+
+
+def test_branch_wip_switches_and_keeps_uncommitted_changes(repo: Path) -> None:
+    status = make_dirty(repo)
+    head = git(repo, "rev-parse", "HEAD")
+    r = run(repo, "branch", "--wip", "wip/m7-s1")
+    assert r.returncode == 0, r.stderr
+    assert git(repo, "branch", "--show-current") == "wip/m7-s1"
+    assert git(repo, "rev-parse", "HEAD") == head == git(repo, "rev-parse", "main")
+    assert git(repo, "status", "--porcelain") == status
+    assert (repo / "tracked.txt").read_text() == "v2 uncommitted"
+    assert (repo / "new.txt").read_text() == "untracked"
+    assert git(repo, "config", "--default", "", "branch.wip/m7-s1.merge") == ""
+
+
+def test_branch_wip_works_on_clean_tree(repo: Path) -> None:
+    assert run(repo, "branch", "--wip", "wip/clean").returncode == 0
+    assert git(repo, "branch", "--show-current") == "wip/clean"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("branch", "--wip"),
+        ("branch", "--wip", "feat/x"),  # not wip/*
+        ("branch", "--wip", "wip/"),
+        ("branch", "--wip", "wip/x", "main"),  # no base: always current HEAD
+        ("branch", "--wip", "wip/a..b"),
+        ("branch", "--wip", "--force"),
+        ("branch", "--switch", "--wip", "wip/x"),
+        ("branch", "--wip", "--switch", "wip/x"),
+    ],
+)
+def test_branch_wip_rejected_arguments(repo: Path, args: tuple[str, ...]) -> None:
+    status = make_dirty(repo)
+    before = git(repo, "for-each-ref")
+    r = run(repo, *args)
+    assert r.returncode != 0
+    assert git(repo, "for-each-ref") == before
+    assert git(repo, "branch", "--show-current") == "main"
+    assert git(repo, "status", "--porcelain") == status
+
+
+def test_branch_wip_refuses_existing_branch(repo: Path) -> None:
+    git(repo, "branch", "wip/old")
+    make_dirty(repo)
+    r = run(repo, "branch", "--wip", "wip/old")
+    assert r.returncode != 0 and "zaten var" in r.stderr
+    assert git(repo, "branch", "--show-current") == "main"
+
+
+def test_branch_wip_refuses_detached_head(repo: Path) -> None:
+    git(repo, "switch", "-q", "--detach", "HEAD")
+    (repo / "new.txt").write_text("x")
+    r = run(repo, "branch", "--wip", "wip/d")
+    assert r.returncode != 0 and "detached" in r.stderr
+    assert git(repo, "branch", "--list", "wip/d") == ""
+
+
+def test_branch_wip_refuses_staged_changes(repo: Path) -> None:
+    make_dirty(repo)
+    git(repo, "add", "tracked.txt")
+    status = git(repo, "status", "--porcelain")
+    r = run(repo, "branch", "--wip", "wip/s")
+    assert r.returncode != 0 and "stage" in r.stderr
+    assert git(repo, "branch", "--list", "wip/s") == ""
+    assert git(repo, "status", "--porcelain") == status
+
+
+def test_branch_wip_refuses_conflict(repo: Path) -> None:
+    (repo / "c.txt").write_text("base")
+    git(repo, "add", "c.txt")
+    git(repo, "commit", "-q", "-m", "base")
+    git(repo, "switch", "-q", "-c", "side")
+    (repo / "c.txt").write_text("side")
+    git(repo, "commit", "-qam", "side")
+    git(repo, "switch", "-q", "main")
+    (repo / "c.txt").write_text("main")
+    git(repo, "commit", "-qam", "main")
+    merge = subprocess.run(["git", "merge", "-q", "side"], cwd=repo, capture_output=True)
+    assert merge.returncode != 0
+    r = run(repo, "branch", "--wip", "wip/c")
+    assert r.returncode != 0 and "çakışma" in r.stderr
+    assert git(repo, "branch", "--list", "wip/c") == ""
+    assert git(repo, "branch", "--show-current") == "main"
+
+
+def snapshot(repo: Path) -> tuple[str, str, str, str]:
+    return (
+        git(repo, "rev-parse", "HEAD"),
+        git(repo, "branch", "--show-current"),
+        git(repo, "status", "--porcelain"),
+        git(repo, "for-each-ref", "--format=%(refname)", "refs/heads"),
+    )
+
+
+def test_branch_wip_refuses_merge_head_without_staged_changes(repo: Path) -> None:
+    commit(repo, "base")
+    git(repo, "switch", "-q", "-c", "side")
+    commit(repo, "side")
+    git(repo, "switch", "-q", "main")
+    commit(repo, "main2")
+    git(repo, "merge", "-q", "-s", "ours", "--no-ff", "--no-commit", "side")
+    assert git(repo, "diff", "--cached", "--name-only") == ""
+    assert git(repo, "ls-files", "--unmerged") == ""
+    assert (repo / ".git" / "MERGE_HEAD").exists()
+    before = snapshot(repo)
+    r = run(repo, "branch", "--wip", "wip/m")
+    assert r.returncode != 0 and "yarım Git işlemi var (MERGE_HEAD)" in r.stderr
+    assert snapshot(repo) == before
+    assert git(repo, "branch", "--list", "wip/m") == ""
+
+
+@pytest.mark.parametrize("op", ["cherry-pick", "revert"])
+def test_branch_wip_refuses_sequencer_between_picks(repo: Path, op: str) -> None:
+    (repo / "c.txt").write_text("base")
+    git(repo, "add", "c.txt")
+    git(repo, "commit", "-q", "-m", "base")
+    if op == "cherry-pick":
+        git(repo, "switch", "-q", "-c", "side")
+        (repo / "c.txt").write_text("side")
+        git(repo, "commit", "-qam", "first")
+        commit(repo, "second")
+        picks = [git(repo, "rev-parse", "side~1"), git(repo, "rev-parse", "side")]
+        git(repo, "switch", "-q", "main")
+        (repo / "c.txt").write_text("main")
+        git(repo, "commit", "-qam", "main")
+    else:
+        (repo / "c.txt").write_text("a")
+        git(repo, "commit", "-qam", "first")
+        (repo / "c.txt").write_text("b")
+        git(repo, "commit", "-qam", "second")
+        picks = [git(repo, "rev-parse", "HEAD~1"), git(repo, "rev-parse", "HEAD")]
+    seq = subprocess.run(["git", op, "--no-edit", *picks], cwd=repo, capture_output=True)
+    assert seq.returncode != 0
+    # Resolve and commit the first pick: the *_HEAD file goes, the sequencer stays.
+    (repo / "c.txt").write_text("resolved")
+    git(repo, "add", "c.txt")
+    git(repo, "commit", "-q", "--no-edit")
+    for head in ("CHERRY_PICK_HEAD", "REVERT_HEAD"):
+        assert not (repo / ".git" / head).exists()
+    assert (repo / ".git" / "sequencer").is_dir()
+    assert git(repo, "status", "--porcelain") == ""
+    before = snapshot(repo)
+    r = run(repo, "branch", "--wip", "wip/q")
+    assert r.returncode != 0 and "yarım Git işlemi var (sequencer)" in r.stderr
+    assert snapshot(repo) == before
+    assert git(repo, "branch", "--list", "wip/q") == ""
+
+
+@pytest.mark.parametrize(
+    ("condition", "message"),
+    [
+        ('[ "$1" = status ]', "git status başarısız"),
+        ('[ "$1" = ls-files ]', "git ls-files başarısız"),
+        ('[ "$1" = rev-parse ] && [ "$2" = --git-path ]', "git rev-parse --git-path başarısız"),
+    ],
+)
+def test_branch_wip_refuses_when_git_query_fails(
+    repo: Path, condition: str, message: str
+) -> None:
+    make_dirty(repo)
+    before = snapshot(repo)
+    real = shutil.which("git")
+    wrapper = repo.parent / "bin" / "git"
+    wrapper.write_text(f'#!/bin/sh\n{condition} && exit 128\nexec "{real}" "$@"\n')
+    wrapper.chmod(0o755)
+    r = run(repo, "branch", "--wip", "wip/f")
+    wrapper.unlink()
+    assert r.returncode != 0 and message in r.stderr
+    assert snapshot(repo) == before
+    assert git(repo, "branch", "--list", "wip/f") == ""
+
+
+def test_normal_branch_switch_still_requires_clean_tree(repo: Path) -> None:
+    make_dirty(repo)
+    r = run(repo, "branch", "--switch", "wip/n", "main")
+    assert r.returncode != 0 and "temiz değil" in r.stderr
+    assert git(repo, "branch", "--list", "wip/n") == ""
+
+
+def test_wip_commit_push_goes_only_to_same_wip_branch(repo: Path) -> None:
+    make_dirty(repo)
+    main_remote = git(repo.parent / "origin.git", "rev-parse", "main")
+    assert run(repo, "branch", "--wip", "wip/m7-s1").returncode == 0
+    git(repo, "add", "--", "tracked.txt", "new.txt")
+    git(repo, "commit", "-q", "-m", "wip(M7-S1): unverified work in progress")
+    r = run(repo, "push")
+    assert r.returncode == 0, r.stderr
+    bare = repo.parent / "origin.git"
+    assert git(bare, "rev-parse", "refs/heads/wip/m7-s1") == git(repo, "rev-parse", "HEAD")
+    assert git(bare, "rev-parse", "main") == main_remote
+    assert remote_heads(repo).splitlines() == ["refs/heads/main", "refs/heads/wip/m7-s1"]
+
+
+def test_wip_push_keeps_push_target_checks(repo: Path) -> None:
+    other = repo.parent / "other.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(other)], check=True)
+    git(repo, "config", "remote.origin.pushurl", str(other))
+    assert run(repo, "branch", "--wip", "wip/t").returncode == 0
+    r = run(repo, "push")
+    assert r.returncode != 0 and "gönderim hedefi" in r.stderr
+    assert git(other, "for-each-ref") == ""
+    assert "wip/t" not in remote_heads(repo)
+
+
+def test_wip_push_refuses_non_fast_forward(repo: Path) -> None:
+    assert run(repo, "branch", "--wip", "wip/nf").returncode == 0
+    commit(repo, "a")
+    assert run(repo, "push").returncode == 0
+    remote = git(repo.parent / "origin.git", "rev-parse", "wip/nf")
+    git(repo, "reset", "-q", "--hard", "HEAD~1")
+    commit(repo, "b")
+    assert run(repo, "push").returncode != 0
+    assert git(repo.parent / "origin.git", "rev-parse", "wip/nf") == remote
+
+
 # --- push -------------------------------------------------------------------------------
 
 def test_push_sends_current_branch_to_same_name(repo: Path) -> None:
@@ -269,6 +495,7 @@ def decide(command: str) -> str:
     "command",
     ["bash scripts/lead-git.sh push", "bash scripts/lead-git.sh branch feat/x main",
      "bash scripts/lead-git.sh branch --switch feat/x main",
+     "bash scripts/lead-git.sh branch --wip wip/m7-s1",
      "bash scripts/lead-git.sh pr main 'Title' 'Body'"],
 )
 def test_lead_allows_interface(command: str) -> None:

@@ -46,7 +46,8 @@ hata/ret/kimlik/ağ/kota/timeoutta dur, retry/fallback yok; sonuç iş başlang�
 Otomatik stash/temizleme/dal değiştirme/dal oluşturma/pull/merge/rebase/reset/push yoktur;
 dal oluşturma, push ve PR yalnız aşağıdaki “Lead Git yazma arayüzü (KARAR)” ile yapılır.
 Yalnız lead, kullanıcıdan doğrudan açık hedef isteği gelince ve başarılı başlangıç
-kontrolüyle temiz çalışma ağacı varsa dal değiştirebilir. Hedefin tam adı, yalnız
+kontrolüyle temiz çalışma ağacı varsa dal değiştirebilir (tek istisna: aşağıdaki
+`branch --wip`, değişiklikleri koruyarak yeni `wip/*` dalı açar). Hedefin tam adı, yalnız
 ASCII harf/rakam, nokta, alt çizgi, tire ve eğik çizgiden oluşmalı; ilk karakter
 tire olamaz ve tam hedef tek argüman olmalıdır. Wildcard kuralını uygulama öncesi
 lead denetler. Önce ayrı ve doğrudan `git branch -avv` çağrısıyla hedefin tam
@@ -76,12 +77,25 @@ doğrudandır. Dal/taban adları yukarıdaki switch kuralındaki karakter sını
   dal yoksa ve taban bir commit'e çözülüyorsa yerel dal oluşturur, geçmez ve upstream
   bağlamaz. Kullanıcı açıkça “aç ve geç” dediyse `branch --switch <yeni-dal> <taban>`.
   `git status` hata verirse dal oluşturulmaz. Ad veya taban eksik/belirsizse sor. Mevcut dala geçiş yukarıdaki switch kuralıyla sürer.
+- **WIP dalı (başka makinede sürdürme):** Yalnız kullanıcı bitmemiş işi WIP dalına taşımayı
+  açıkça isteyip `wip/` ile başlayan adı verdiyse `bash scripts/lead-git.sh branch --wip <wip/ad>`.
+  Taban her zaman mevcut HEAD'dir; dal açılır ve geçilir, commit edilmemiş ve izlenmeyen
+  değişiklikler aynen korunur. Detached HEAD, önceden stage edilmiş dosya, çakışmalı dosya
+  veya yarım merge/rebase/cherry-pick/revert (stage farkı olmasa da; çoklu cherry-pick/revert'in
+  `sequencer` ara durumu dahil) varsa, aynı adlı yerel dal zaten varsa ya da `git status`,
+  `git ls-files` veya `git rev-parse --git-path` hata verirse betik durur. Normal `branch`/`branch --switch` için temiz ağaç şartı değişmez. WIP commit'i
+  adım 8'deki `git add -- <dosya>` / `git commit -m` ile, review ve kontroller bitmeden
+  atılabilir; başlık `wip(iş-kodu): ...` olur ve gövde doğrulanmadığını söyler.
 - **Push:** Kullanıcının “push et” demesi yeterlidir; ikinci onay istenmez.
   `bash scripts/lead-git.sh push` mevcut dalı force ve etiket olmadan origin üzerindeki
   aynı adlı dala gönderir. Detached HEAD, origin yokluğu, dalın upstream'inin başka
   remote/dal adını göstermesi veya origin'in etkin gönderim hedefinin (pushurl dahil) tek
   ve okuma adresiyle aynı olmaması hedef belirsizliğidir; betik durur. Kullanıcı başka hedef
   istediyse veya push reddedilirse (non-fast-forward, koruma, kimlik) dur ve bildir.
+  WIP istisnası: kullanıcı açıkça push isterse, doğrulama bitmemiş WIP commit'i yalnız
+  mevcut `wip/*` dalındayken aynı `push` komutuyla origin'deki aynı adlı `wip/*` dalına
+  gönderilebilir. Bu push testlerin/review'un geçtiği anlamına gelmez; merge, deploy ve
+  diğer dallara push engelleri, force yasağı ve origin hedef kontrolleri aynen sürer.
 - **PR:** Kullanıcı “PR aç” dediyse ve hedef dal kullanıcı tarafından söylenmiş ya da
   konuşmada açıkça belirlenmişse `bash scripts/lead-git.sh pr <hedef-dal> <başlık> <gövde>`.
   Repo origin URL'sinden çözülür (GitHub değilse durur). Mevcut dal origin'de yoksa veya
@@ -213,7 +227,7 @@ yalnız kod/test/config işleri içindir.
 5. Onay STATE.md'ye iş adı ve kapsamıyla tek kısa satır olarak yazılır (yalnız lead).
 
 - **Kullanıcı istisnası:** Kullanıcı, tek ek tur kullanıldıktan sonra, iş kodu ve kapsadığı bulgular adıyla belirtilmiş, tek seferlik bir ek tur onayı verebilir. Onay chat'te açıkça "istisna" ifadesiyle verilir; Lead bunu gerekçesiyle STATE.md'ye kaydeder ve uygular. İstisna kapsam dışına genişletilemez, kendini yenilemez; sonraki review'da yeni must-fix çıkarsa Lead durur ve kullanıcıya bildirir.
-- **WIP koruması:** Açık engel varken feature branch'e WIP commit atılabilir. Push, main'e merge ve deploy, engeller kapanana kadar yapılmaz.
+- **WIP koruması:** Açık engel varken feature branch'e WIP commit atılabilir. Push, main'e merge ve deploy, engeller kapanana kadar yapılmaz. Tek istisna: kullanıcı açıkça isterse WIP commit'i “Lead Git yazma arayüzü (KARAR)” WIP kurallarıyla yalnız origin'deki aynı adlı `wip/*` dalına push edilebilir; merge ve deploy engeli sürer.
 
 ## Review sınıf sınırı (KARAR)
 

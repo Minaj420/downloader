@@ -4,6 +4,8 @@
 #
 #   bash scripts/lead-git.sh branch <yeni-dal> <taban>          yerel dal oluştur (geçme)
 #   bash scripts/lead-git.sh branch --switch <yeni-dal> <taban> yerel dal oluştur ve geç
+#   bash scripts/lead-git.sh branch --wip <wip/ad>              HEAD'den wip/* aç ve geç;
+#                                                               commit edilmemiş değişiklikler korunur
 #   bash scripts/lead-git.sh push                               mevcut dal -> origin/<aynı ad>
 #   bash scripts/lead-git.sh pr <hedef-dal> <başlık> <gövde>    pushlanmış mevcut daldan PR aç
 #
@@ -12,8 +14,8 @@ set -euo pipefail
 
 die() { echo "lead-git: HATA: $*" >&2; exit 1; }
 usage() {
-  echo "Kullanım: bash scripts/lead-git.sh branch [--switch] <yeni-dal> <taban> | push |" \
-       "pr <hedef-dal> <başlık> <gövde>" >&2
+  echo "Kullanım: bash scripts/lead-git.sh branch [--switch] <yeni-dal> <taban> |" \
+       "branch --wip <wip/ad> | push | pr <hedef-dal> <başlık> <gövde>" >&2
   exit 2
 }
 
@@ -75,7 +77,34 @@ github_repo() {  # origin URL'sinden OWNER/REPO
   printf '%s' "$path"
 }
 
+# WIP dalı: mevcut HEAD'den yeni wip/* dalı açar ve geçer. Çalışma ağacı ve index'e
+# dokunulmaz (aynı commit), bu yüzden commit edilmemiş ve izlenmeyen dosyalar aynen kalır.
+# Önceden stage edilmiş dosya, çakışma veya yarım merge/rebase/cherry-pick/revert
+# (çoklu cherry-pick/revert'in sequencer ara durumu dahil) varsa durur. Git sorgu
+# hataları boş sonuç sayılmaz.
+cmd_branch_wip() {
+  [[ $# -eq 1 ]] || usage
+  local name=$1 sha out unmerged p path
+  [[ $name == wip/?* ]] || die "WIP dal adı wip/ ile başlamalı: $name"
+  valid_name "$name" || die "dal adı izinli biçimde değil: $name"
+  current_branch >/dev/null
+  sha="$(git rev-parse --verify --quiet HEAD^{commit})" || die "HEAD bir commit'e çözülmüyor"
+  out="$(git status --porcelain --untracked-files=normal)" || die "git status başarısız"
+  unmerged="$(git ls-files --unmerged)" || die "git ls-files başarısız"
+  [[ -z $unmerged ]] || die "çakışmalı dosya var"
+  for p in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer; do
+    path="$(git rev-parse --git-path "$p")" || die "git rev-parse --git-path başarısız"
+    [[ -n $path ]] || die "git rev-parse --git-path boş döndü ($p)"
+    [[ ! -e $path ]] || die "yarım Git işlemi var ($p)"
+  done
+  git diff --cached --quiet || die "önceden stage edilmiş değişiklik var"
+  git show-ref --verify --quiet "refs/heads/$name" && die "yerel dal zaten var: $name"
+  git switch --no-guess --no-track -c "$name" "$sha"
+  [[ -z $out ]] || echo "Commit edilmemiş değişiklikler $name dalına aynen taşındı."
+}
+
 cmd_branch() {
+  if [[ ${1-} == --wip ]]; then shift; cmd_branch_wip "$@"; return; fi
   local switch=0
   if [[ ${1-} == --switch ]]; then switch=1; shift; fi
   [[ $# -eq 2 ]] || usage
