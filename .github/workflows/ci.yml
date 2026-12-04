@@ -69,3 +69,37 @@ jobs:
 
       - name: Test
         run: npm test
+
+  docker-smoke:
+    name: Docker image health
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # Builds the real image and waits for the container to start and, when the
+      # Dockerfile defines a HEALTHCHECK, to become healthy. No external media
+      # sources are used.
+      - name: Build and start container
+        run: docker compose up --build --wait --wait-timeout 120 downloader
+
+      # Independent of the HEALTHCHECK definition: if it were removed, --wait
+      # would pass on "running" alone. Require exactly HTTP 200 (no redirects
+      # followed); a curl connection error or timeout also fails the step.
+      - name: Check health endpoint returns HTTP 200
+        run: |
+          status=$(curl --silent --show-error --output /dev/null --max-time 5 \
+            --write-out '%{http_code}' http://localhost:8080/api/v1/health)
+          echo "GET /api/v1/health -> HTTP ${status}"
+          test "${status}" = "200"
+
+      - name: Show compose logs on failure
+        if: failure()
+        run: docker compose logs --no-color downloader
+
+      - name: Clean up
+        if: always()
+        run: docker compose down
