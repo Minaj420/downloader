@@ -47,7 +47,7 @@
 - should-fix: lead.md eski bootstrap referansı.
 - Takip: scripts/claude-agent.py review prompt'unu yeni review sınıf sınırıyla eşitle; ARCH §59 zamanlaması erteleme kararı öncesinden.
 - should-fix: geniş git diff/log izinleri --output seçeneğini dışlamıyor; yalnız salt-okunur biçimler kullanılır, config bakımı ayrı.
-- gh PR wildcard'ları repo/hedef/body-file sınırını sağlamaz; açık repo/base/head ve düz metin body kullanılmalı.
+- Lead Git: betik ve izin modeli hedefli testte geçti; OpenCode yeniden başlatıldıktan sonra canlı izin davranışı doğrulanacak. PR metni tek tırnakla geçirilmeli; origin URL yönlendirmeleri ve mirror ayarı bu kurulumda kullanılmıyor.
 - Canlı slash yüklenmesi ve tüm ask/deny/yol dışı izin sınırları doğrulanmış değil.
 ## Son gate
 - 2026-12-03 v0.1 son gate 8/8 PASS, yerel Linux: backend pytest 4006 geçti/3 atlandı/5 uyarı; frontend 492 test, kontrast 20/20. Compose kabulü ayrı.

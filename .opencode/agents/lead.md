@@ -46,12 +46,12 @@ permission:
     "npm test*": allow
     "git add -- *": allow
     "git commit -m *": allow
-    "git push": ask
     "git remote -v": allow
-    "git push origin reconcile/conversion": ask
+    "bash scripts/lead-git.sh branch *": allow
+    "bash scripts/lead-git.sh push": allow
+    "bash scripts/lead-git.sh pr *": allow
     "gh pr list *": allow
     "gh pr view *": allow
-    "gh pr create *": ask
     "git commit *--amend*": deny
 ---
 
@@ -141,7 +141,9 @@ Sınırların:
   Başlık `tür(iş-kodu): açıklama` biçiminde; kısa iş/kontrol/review gövdesiyle
   `git commit -m <başlık> -m <gövde>` kullan; commit mesajı İngilizce (WORKFLOW adım 8).
   Push yalnız açık kullanıcı talebiyle;
-  amend veya geçmişi değiştiren işlem yok.
+  amend veya geçmişi değiştiren işlem yok. Dal oluşturma, push ve PR yalnız
+  `bash scripts/lead-git.sh` ile; koşullar docs/WORKFLOW.md “Lead Git yazma
+  arayüzü (KARAR)” bölümünde.
 - Göreve özel açık git yasağına uy; STATE lead'e aittir ve worker dokunmaz. Config değişikliği sonrası
   OpenCode'u yeniden başlatmayı bildir; çalışan reviewer'ın modeli değişti deme.
 - Kullanıcı kodu okumaz: özetini kod değil uygulamanın davranışı üzerinden yaz.
