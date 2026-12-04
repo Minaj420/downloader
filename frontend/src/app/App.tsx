@@ -7,6 +7,7 @@ import { LibraryPage } from "../pages/LibraryPage";
 import { NewDownloadPage } from "../pages/NewDownloadPage";
 import { QueuePage } from "../pages/QueuePage";
 import { SettingsPage } from "../pages/SettingsPage";
+import subtractLogo from "./subtract-logo.svg";
 
 export function App() {
   // One client per App instance (the app mounts once); keeps cached reads
@@ -20,8 +21,13 @@ export function App() {
         <div className="app">
           <header className="app-header">
             <div className="brand">
-              <span className="brand-mark" aria-hidden="true" />
-              <span className="brand-name">Downloader</span>
+              <img
+                className="brand-logo"
+                src={subtractLogo}
+                alt="Subtract"
+                width={1947}
+                height={373}
+              />
             </div>
             <nav className="app-nav" aria-label="Primary">
               <NavLink to="/" end>

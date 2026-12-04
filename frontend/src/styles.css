@@ -130,19 +130,15 @@ body {
   gap: var(--space-2);
 }
 
-.brand-mark {
-  width: 0.8rem;
-  height: 0.8rem;
-  background: var(--color-accent);
-  clip-path: polygon(0 0, 100% 0, 100% 62%, 62% 100%, 0 100%);
-}
-
-.brand-name {
-  font-family: var(--font-display);
-  font-size: 1.1rem;
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: 0.14em;
+/* Subtract logo (1947x373 artwork): ~11rem wide, ~34px tall at default font
+   size; the intrinsic width/height attributes plus aspect-ratio reserve the
+   box so nothing shifts, and max-width lets it shrink on narrow displays. */
+.brand-logo {
+  display: block;
+  width: 11rem;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 1947 / 373;
 }
 
 .app-nav {
@@ -235,7 +231,7 @@ body {
 
 /* Add Media panel (UI_DIRECTION §4): hairline border, raised surface,
    minimal shadow, distinct header strip with the orange `01` plate carrying
-   the single clip-corner motif (same language as the brand mark). */
+   the single clip-corner motif. */
 .analyze-form {
   display: flex;
   flex-direction: column;
