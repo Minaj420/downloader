@@ -9,7 +9,7 @@
 - v0.1 kapandı (`v0.1.0`): son gate 8/8, kullanıcı Docker Compose kabulü 5/5 PASS; plansız v0.1 zorunluluğu saptanmadı.
 - **OPS-HTTP500:** 2026-12-04 Fedora Compose smoke PASS; ilk GitHub Actions Docker koşusu ve homelab doğrulaması bekliyor.
 - **OPS-YTDLP-PIN kapandı:** Compose imajı derlendi ve başladı; `yt-dlp` 2026.11.23 doğrulandı. Kullanıcı gerçek kaynaktan tek parça indirme denemesini PASS bildirdi.
-- **Operasyon ve ölçüm:** M7/S1 `wip/m7-s1`: 2026-12-05 izole macOS Compose smoke PASS (eksik kimlik ve 0:0 reddi, non-root indirme, restart ve yedek doğrulamalı yükseltme sonrası History/Library). Eksik yedek önkoşulu ayrı denendi; tam geri yükleme ve Fedora/SELinux doğrulaması bekliyor. Son kod review’u temiz; onaylı istisna kullanıldı. Sonraki işler: bağımlılık kilidi, audit, kapsam/hız, imaj/RAM/log ölçümü.
+- **Operasyon ve ölçüm:** M7/S1 `wip/m7-s1-non-root-compose`: 2026-12-05 izole macOS Compose smoke PASS (eksik/root kimliği reddi, non-root indirme, restart ve yedek doğrulamalı yükseltme sonrası History/Library; eksik yedek de denendi). Eski CMD'yi bekleyen beş CI testi kullanıcı onaylı tek seferlik istisnayla `downloader-start` akışına uyarlandı; yerel 13 test PASS. GitHub CI, tam geri yükleme ve Fedora/SELinux doğrulaması bekliyor. Sonraki işler: bağımlılık kilidi, audit, kapsam/hız, imaj/RAM/log ölçümü.
 - **Yedek ve yükseltme (planlandı, başlanmadı):** Gerçek homelab yedeği ve geri dönüş, yükseltme provası ve geri alma planı. OPS-RESTORE: 2026-12-03 örnek veriyle aynı v0.1.0 imajında iki izole Compose ortamında geçmiş, katalog ve dosya PASS; canlı yedek/Plex, sürümler arası dönüş ve kesilmiş işler denenmedi.
 - **RETRO-V01 (planlandı, henüz başlanmadı):** v0.1 ajan sürecini değerlendir: review'da gerçek hatalar ve gürültü, en çok kota tüketen milestone'lar, Opus seçiminin nerede gerekli olduğu.
 - **Library → Dosyayı indir (v0.2, onaysız; M8'den ayrı):** App Library/Plex'ten tarayıcıya tek parça; dönüşüm, sunucuda ek kopya ve albüm ZIP'i ilk kapsama dahil değil. v0.2 kapsamı için kullanımda takılınan yerler not edilir.
@@ -70,7 +70,7 @@
   Kaynak etiketi doğrulanmaz; timeout 3600 sn. Bozuk profil DTO/SSE'yi bozabilir; sessiz Original fallback yok.
 - Gerçek ağ/container kurtarma denendi; collection remux ve dönüşüm iptali kullanıcı smoke'unda denenmedi.
 - M6.2 containment planlama anında; nested yazmadan önce writer kök/parent doğrulamalı;
-  root içi symlink davranışı TOCTOU koruması değil. Container root; hard link gerekli.
+  root içi symlink davranışı TOCTOU koruması değil. Hard link gerekli.
 - Claude izinleri OS sandbox değil; built-in plugin'ler kalır, log kaynak metni içerebilir;
   izleyiciyi kapatmak işi durdurmaz, ana çağrı açık kalmalı.
 - Accepted: Delete File stat/unlink penceresi, bazı terminal parent retryable alanları,

@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_graceful_shutdown import _start_script_commands
+
 DOCKERFILE = Path(__file__).resolve().parents[2] / "Dockerfile"
 DENO_COPY = "COPY --from=denoland/deno:bin-2.9.8 /deno /usr/local/bin/deno"
 YTDLP_INSTALL = 'pip install --no-cache-dir "yt-dlp[default]==2026.11.23"'
@@ -63,10 +65,14 @@ def test_runtime_installs_ytdlp_default_extra_quoted(runtime_stage: str) -> None
 
 def test_runtime_keeps_existing_ffmpeg_and_cmd(runtime_stage: str) -> None:
     assert "apt-get install -y --no-install-recommends ffmpeg" in runtime_stage
-    assert (
-        "alembic upgrade head && exec uvicorn app.main:app" in runtime_stage
-    )
-    assert "--timeout-graceful-shutdown 5" in runtime_stage
+    commands = _start_script_commands()  # Also asserts CMD == ["downloader-start"].
+    assert "set -eu" in commands
+    assert commands.count("alembic upgrade head") == 1
+    assert commands.index("set -eu") < commands.index("alembic upgrade head")
+    # Alembic must precede the final exec of uvicorn.
+    assert commands[-1].startswith("exec uvicorn app.main:app ")
+    assert commands.index("alembic upgrade head") < len(commands) - 1
+    assert commands[-1].count("--timeout-graceful-shutdown 5") == 1
 
 
 def _build_check_run(runtime_stage: str) -> str:

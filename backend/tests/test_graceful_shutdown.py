@@ -71,6 +71,10 @@ def _runtime_stage_lines() -> list[str]:
     return lines[from_indexes[-1]:]
 
 
+START_COMMAND = "downloader-start"
+START_PATH = "/usr/local/bin/downloader-start"
+
+
 def _runtime_cmd() -> list[str]:
     cmd_lines = [
         line.strip() for line in _runtime_stage_lines() if line.strip().upper().startswith("CMD ")
@@ -83,13 +87,49 @@ def _runtime_cmd() -> list[str]:
     return parsed
 
 
+def _start_script_commands() -> list[str]:
+    """Executable lines of the heredoc script that the real CMD runs.
+
+    The CMD must be exactly ``["downloader-start"]`` and the script must be the
+    ``COPY`` heredoc installed at that path in the runtime stage; comments and
+    blank lines are dropped so commented-out commands never count.
+    """
+    assert _runtime_cmd() == [START_COMMAND]
+    lines = _runtime_stage_lines()
+    copies = [
+        i
+        for i, line in enumerate(lines)
+        if line.startswith("COPY ")
+        and "<<'EOF'" in line
+        and line.rstrip().endswith(" " + START_PATH)
+    ]
+    assert len(copies) == 1, "expected one COPY heredoc installing downloader-start"
+    body: list[str] = []
+    for line in lines[copies[0] + 1:]:
+        if line == "EOF":
+            break
+        body.append(line)
+    else:
+        raise AssertionError("downloader-start heredoc is not terminated")
+    assert body and body[0] == "#!/bin/sh", body[:1]
+    return [
+        line.rstrip()
+        for line in body
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
 def _uvicorn_args() -> list[str]:
-    cmd = _runtime_cmd()
-    assert cmd[:2] == ["sh", "-c"] and len(cmd) == 3, cmd
-    tokens = shlex.split(cmd[2])
-    prefix = ["alembic", "upgrade", "head", "&&", "exec", "uvicorn"]
-    assert tokens[: len(prefix)] == prefix, tokens
-    args = tokens[len(prefix):]
+    commands = _start_script_commands()
+    # Fail fast, and the real order: top-level Alembic, then the final exec.
+    assert "set -eu" in commands
+    assert commands.count("alembic upgrade head") == 1, commands
+    assert commands.index("set -eu") < commands.index("alembic upgrade head")
+    exec_line = commands[-1]
+    assert commands.index("alembic upgrade head") < len(commands) - 1
+    tokens = shlex.split(exec_line)
+    assert tokens[:2] == ["exec", "uvicorn"], tokens
+    args = tokens[2:]
     # A single exec'd uvicorn: nothing may run after it or wrap it.
     for operator in ("&&", "||", ";", "|", "&"):
         assert operator not in args, args
