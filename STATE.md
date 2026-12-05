@@ -7,7 +7,7 @@
 - Bekleyen toplu Compose smoke (Subtract marka işleri): Masaüstü/dar ekranda üst logo oranı ve menü/durum taşması; sekme ikonu ve başlığı, API docs başlığı ve Plex uyarısında Subtract adı.
 ## Sıradaki iş
 - v0.1 kapandı (`v0.1.0`): son gate 8/8, kullanıcı Docker Compose kabulü 5/5 PASS; plansız v0.1 zorunluluğu saptanmadı.
-- **OPS-HTTP500:** 2026-12-04 Fedora Compose smoke PASS; ilk GitHub Actions Docker koşusu ve homelab doğrulaması bekliyor.
+- **OPS-HTTP500:** 2026-12-04 Fedora ve 2026-12-05 izole homelab Compose smoke PASS (container healthy, sağlık uç noktası HTTP 200, ana sayfa Chromium'da açıldı). İlk GitHub Actions Docker koşusunun sonucu henüz doğrulanmadı.
 - **OPS-YTDLP-PIN kapandı:** Compose imajı derlendi ve başladı; `yt-dlp` 2026.11.23 doğrulandı. Kullanıcı gerçek kaynaktan tek parça indirme denemesini PASS bildirdi.
 - **Operasyon ve ölçüm:** M7/S1 (non-root UID/GID) `wip/m7-s1-non-root-compose` dalında, `main`'e alınmadı. Kod incelemesi temiz; 2026-12-05 izole macOS Compose denemesi PASS (eksik/root kimliği reddi, non-root indirme, restart ve yükseltme sonrası History/Library). Tam yedekten geri yükleme ve Fedora/SELinux doğrulaması bekliyor. Diğer planlar: Python bağımlılık kilidi, `pip-audit`/`npm audit`, test kapsamı ve en yavaş testler, imaj boyutu, boşta RAM ve log büyümesi.
 - **Yedek ve yükseltme (planlandı, başlanmadı):** Gerçek homelab yedeği ve geri dönüş, yükseltme provası ve geri alma planı. OPS-RESTORE: 2026-12-03 örnek veriyle aynı v0.1.0 imajında iki izole Compose ortamında geçmiş, katalog ve dosya PASS; canlı yedek/Plex, sürümler arası dönüş ve kesilmiş işler denenmedi.
